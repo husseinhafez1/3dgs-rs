@@ -1,15 +1,17 @@
-#![no_std]
+﻿#![no_std]
 
 use spirv_std::spirv;
-use spirv_std::glam::UVec3;
+use spirv_std::glam::{Vec3, Vec4};
 
-#[spirv(compute(threads(64)))]
-pub fn double_cs(
-    #[spirv(global_invocation_id)] id: UVec3,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 0)] data: &mut [f32],
+#[spirv(vertex)]
+pub fn vs_main(
+    #[spirv(location = 0)] position: Vec3,
+    #[spirv(position)] clip_pos: &mut Vec4,
 ) {
-    let i = id.x as usize;
-    if i < data.len() {
-        data[i] *= 2.0;
-    }
+    *clip_pos = position.extend(1.0);
+}
+
+#[spirv(fragment)]
+pub fn fs_main(frag_color: &mut Vec4) {
+    *frag_color = Vec4::new(1.0, 1.0, 1.0, 1.0);
 }

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use winit::{
     application::ApplicationHandler,
     event::WindowEvent,
@@ -6,10 +8,17 @@ use winit::{
 };
 
 /// Callbacks for a windowed app, decoupled from winit's event loop plumbing.
+///
+/// The window is handed to the handler as an `Arc<Window>` (rather than a
+/// borrowed `&Window`) so the handler can clone it into a `wgpu::Surface<'static>`.
+/// wgpu's `Surface` needs to either borrow the window for its whole lifetime or
+/// own a clone of it; since the surface has to live inside `App` across many
+/// event-loop callbacks, a borrowed reference can't satisfy the borrow checker
+/// here, but an owned `Arc` clone can.
 pub trait WindowHandler {
-    fn init(&mut self, window: &Window);
+    fn init(&mut self, window: Arc<Window>);
     fn resized(&mut self, width: u32, height: u32);
-    fn redraw(&mut self, window: &Window);
+    fn redraw(&mut self);
     /// Return `false` to veto the close and keep the window open.
     fn close_requested(&mut self) -> bool {
         true
@@ -35,7 +44,7 @@ impl Default for WindowConfig {
 /// Owns the winit event loop and window, dispatching events to a `WindowHandler`.
 pub struct AppWindow<H: WindowHandler> {
     config: WindowConfig,
-    window: Option<Window>,
+    window: Option<Arc<Window>>,
     handler: H,
 }
 
@@ -65,10 +74,16 @@ impl<H: WindowHandler> ApplicationHandler for AppWindow<H> {
                 self.config.width,
                 self.config.height,
             ));
-        let window = event_loop
-            .create_window(attributes)
-            .expect("failed to create window");
-        self.handler.init(&window);
+        let window = Arc::new(
+            event_loop
+                .create_window(attributes)
+                .expect("failed to create window"),
+        );
+
+        // Give the handler its own clone; the surface it builds from this
+        // clone will be `'static` because it owns a reference-counted handle
+        // to the window instead of borrowing one.
+        self.handler.init(window.clone());
         self.window = Some(window);
     }
 
@@ -85,7 +100,7 @@ impl<H: WindowHandler> ApplicationHandler for AppWindow<H> {
                 self.handler.resized(size.width, size.height);
             }
             WindowEvent::RedrawRequested => {
-                self.handler.redraw(window);
+                self.handler.redraw();
                 window.request_redraw();
             }
             _ => {}
