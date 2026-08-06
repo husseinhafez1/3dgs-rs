@@ -1,0 +1,21 @@
+[package]
+name = "splatt-rs"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+wgpu = { version = "30", features = ["spirv"] }
+winit = "0.30"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+glam = "0.30.10"
+
+[build-dependencies]
+spirv-builder = { git = "https://github.com/Rust-GPU/rust-gpu" }
+glam = "0.30.10"
+
+[profile.release.build-override]
+opt-level = 3
+codegen-units = 16
+[profile.dev.build-override]
+opt-level = 3
