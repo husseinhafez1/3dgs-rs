@@ -1,8 +1,14 @@
-use wgpu::{PollError, util::DeviceExt};
+use wgpu::{util::DeviceExt};
 use std::borrow::Cow;
 use bytemuck::cast_slice;
+use winit::window::Window;
+
+mod ply;
+mod window;
+use window::{AppWindow, WindowConfig, WindowHandler};
 
 const SHADER_SPV: &[u8] = include_bytes!(env!("SHADER_SPV_PATH"));
+const PORCUPINE_PLY: &str = "models/porcupine/Fisher_and_Porcupine_point_cloud.ply";
 
 async fn run() {
     let input: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0];
@@ -111,7 +117,7 @@ async fn run() {
     let submission = queue.submit(Some(encoder.finish()));
     let slice = readback.slice(..);
     slice.map_async(wgpu::MapMode::Read, |_| {});
-    let result = device.poll(wgpu::PollType::Wait {
+    let _result = device.poll(wgpu::PollType::Wait {
         submission_index: Some(submission),
         timeout: None,
     });
@@ -121,6 +127,37 @@ async fn run() {
     println!("output: {:?}", result);
 }
 
+struct App {
+    width: u32,
+    height: u32,
+}
+
+impl App {
+    fn new() -> Self {
+        Self { width: 0, height: 0 }
+    }
+}
+
+impl WindowHandler for App {
+    fn init(&mut self, window: &Window) {
+        let size = window.inner_size();
+        self.width = size.width;
+        self.height = size.height;
+
+        let scene = ply::load_ply(PORCUPINE_PLY).expect("failed to load porcupine ply");
+        println!("loaded {} splats from {}", scene.splats.len(), PORCUPINE_PLY);
+
+        pollster::block_on(run());
+    }
+
+    fn resized(&mut self, width: u32, height: u32) {
+        self.width = width;
+        self.height = height;
+    }
+
+    fn redraw(&mut self, _window: &Window) {}
+}
+
 fn main() {
-    pollster::block_on(run());
+    AppWindow::new(WindowConfig::default(), App::new()).run();
 }
