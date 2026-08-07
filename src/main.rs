@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use bytemuck::{cast_slice, Pod, Zeroable};
-use glam::{Mat4};
+use glam::{Mat3, Mat4, Quat, Vec3};
 use pollster::block_on;
 use wgpu::util::DeviceExt;
 use winit::keyboard::KeyCode;
@@ -16,7 +16,7 @@ use camera::{Camera, CameraMovement};
 use window::{AppWindow, WindowConfig, WindowHandler};
 
 const SHADER_SPV: &[u8] = include_bytes!(env!("SHADER_SPV_PATH"));
-const PORCUPINE_PLY: &str = "models/porcupine/Fisher_and_Porcupine_point_cloud.ply";
+const PORCUPINE_PLY: &str = "models/tomatoes/scene.ply";
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -26,11 +26,25 @@ struct Vertex {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct QuadVertex {
+    offset: [f32; 2],
+}
+
+const QUAD_VERTICES: [QuadVertex; 4] = [
+    QuadVertex { offset: [-1.0, -1.0] },
+    QuadVertex { offset: [1.0, -1.0] },
+    QuadVertex { offset: [-1.0, 1.0] },
+    QuadVertex { offset: [1.0, 1.0] },
+];
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct Uniforms {
     model: [[f32; 4]; 4],
     view: [[f32; 4]; 4],
     proj: [[f32; 4]; 4],
     camera_pos: [f32; 4],
+    viewport: [f32; 4],
 }
 
 #[repr(C)]
@@ -39,12 +53,35 @@ struct SplatSh {
     coeffs: [[f32; 4]; 16],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SplatCov {
+    row0: [f32; 4],
+    row1: [f32; 4],
+    row2: [f32; 4],
+}
+
+fn build_covariance(scale: [f32; 3], rotation: [f32; 4]) -> Mat3 {
+    let q = Quat::from_xyzw(rotation[1], rotation[2], rotation[3], rotation[0]).normalize();
+    let r = Mat3::from_quat(q);
+
+    let s = Mat3::from_cols(
+        Vec3::new(scale[0].exp(), 0.0, 0.0),
+        Vec3::new(0.0, scale[1].exp(), 0.0),
+        Vec3::new(0.0, 0.0, scale[2].exp()),
+    );
+
+    let rs = r * s;
+    rs * rs.transpose()
+}
+
 struct WgpuState {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     render_pipeline: wgpu::RenderPipeline,
+    quad_vertex_buffer: wgpu::Buffer,
     vertex_buffer: wgpu::Buffer,
     vertex_count: u32,
     uniform_buffer: wgpu::Buffer,
@@ -63,8 +100,6 @@ impl WgpuState {
             display: None,
         });
 
-        // Cloning the Arc (rather than borrowing `&window`) is what lets
-        // `create_surface` hand back a `Surface<'static>` that App can store.
         let surface = instance
             .create_surface(window.clone())
             .expect("failed to create surface");
@@ -139,7 +174,7 @@ impl WgpuState {
         let max_extent = (max[0] - min[0]).max(max[1] - min[1]).max(max[2] - min[2]);
         let scale = if max_extent > 0.0 { 1.8 / max_extent } else { 1.0 };
 
-        let sh_data: Vec<SplatSh> = scene
+        let (sh_data, cov_data): (Vec<SplatSh>, Vec<SplatCov>) = scene
             .splats
             .iter()
             .map(|splat| {
@@ -148,9 +183,18 @@ impl WgpuState {
                     let base = i * 3;
                     coeffs[i] = [splat.sh[base], splat.sh[base + 1], splat.sh[base + 2], 0.0];
                 }
-                SplatSh { coeffs }
+
+                let sigma = build_covariance(splat.scale, splat.rotation);
+                let c = sigma.to_cols_array_2d();
+                let cov = SplatCov {
+                    row0: [c[0][0], c[1][0], c[2][0], 0.0],
+                    row1: [c[0][1], c[1][1], c[2][1], 0.0],
+                    row2: [c[0][2], c[1][2], c[2][2], 0.0],
+                };
+
+                (SplatSh { coeffs }, cov)
             })
-            .collect();
+            .unzip();
 
         let vertices: Vec<Vertex> = scene
             .splats
@@ -158,7 +202,7 @@ impl WgpuState {
             .map(|splat| Vertex {
                 position: [
                     (splat.centroid[0] - center[0]) * scale,
-                    (splat.centroid[1] - center[1]) * scale,
+                    -(splat.centroid[1] - center[1]) * scale,
                     (splat.centroid[2] - center[2]) * scale,
                 ],
             })
@@ -171,9 +215,21 @@ impl WgpuState {
             usage: wgpu::BufferUsages::VERTEX,
         });
 
+        let quad_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("quad_vertex_buffer"),
+            contents: cast_slice(&QUAD_VERTICES),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+
         let sh_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("sh_buffer"),
             contents: cast_slice(&sh_data),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+
+        let cov_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("cov_buffer"),
+            contents: cast_slice(&cov_data),
             usage: wgpu::BufferUsages::STORAGE,
         });
 
@@ -207,6 +263,16 @@ impl WgpuState {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -221,6 +287,10 @@ impl WgpuState {
                 wgpu::BindGroupEntry {
                     binding: 1,
                     resource: sh_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: cov_buffer.as_entire_binding(),
                 },
             ],
         });
@@ -243,11 +313,18 @@ impl WgpuState {
                 module: &shader_module,
                 entry_point: Some("vs_main"),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3],
-                })],
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<QuadVertex>() as wgpu::BufferAddress,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x2],
+                    }),
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![1 => Float32x3],
+                    }),
+                ],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader_module,
@@ -255,12 +332,12 @@ impl WgpuState {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: config.format,
-                    blend: Some(wgpu::BlendState::REPLACE),
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
             primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::PointList,
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
                 strip_index_format: None,
                 front_face: wgpu::FrontFace::Ccw,
                 cull_mode: None,
@@ -280,6 +357,7 @@ impl WgpuState {
             queue,
             config,
             render_pipeline,
+            quad_vertex_buffer,
             vertex_buffer,
             vertex_count,
             uniform_buffer,
@@ -297,7 +375,9 @@ impl WgpuState {
     }
 
     fn update_uniforms(&self, camera: &Camera, model: Mat4) {
-        let aspect = self.config.width.max(1) as f32 / self.config.height.max(1) as f32;
+        let width = self.config.width.max(1) as f32;
+        let height = self.config.height.max(1) as f32;
+        let aspect = width / height;
         let projection = Mat4::perspective_rh(camera.zoom.to_radians(), aspect, 0.1, 100.0);
         let view = camera.view_matrix();
         let uniforms = Uniforms {
@@ -305,6 +385,7 @@ impl WgpuState {
             view: view.to_cols_array_2d(),
             proj: projection.to_cols_array_2d(),
             camera_pos: [camera.position.x, camera.position.y, camera.position.z, 0.0],
+            viewport: [width, height, 0.0, 0.0],
         };
         self.queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
@@ -362,8 +443,9 @@ impl WgpuState {
 
             render_pass.set_pipeline(&self.render_pipeline);
             render_pass.set_bind_group(0, &self.bind_group, &[]);
-            render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
-            render_pass.draw(0..self.vertex_count, 0..1);
+            render_pass.set_vertex_buffer(0, self.quad_vertex_buffer.slice(..));
+            render_pass.set_vertex_buffer(1, self.vertex_buffer.slice(..));
+            render_pass.draw(0..4, 0..self.vertex_count);
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
