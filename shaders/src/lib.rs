@@ -39,25 +39,25 @@ pub struct SplatSh {
 
 #[repr(C)]
 #[derive(Copy, Clone)]
-pub struct SplatCov {
-    pub row0: Vec4,
-    pub row1: Vec4,
-    pub row2: Vec4,
-}
-
-fn cov_to_mat3(c: &SplatCov) -> Mat3 {
-    Mat3::from_cols(c.row0.truncate(), c.row1.truncate(), c.row2.truncate())
+pub struct GpuSplat {
+    pub centroid_opacity: Vec4,
+    pub scale: Vec4,
+    pub rotation: Vec4,
 }
 
 fn eval_sh(sh: &SplatSh, dir: Vec3) -> Vec3 {
     let c = |i: usize| sh.coeffs[i].truncate();
 
-    let mut rgb = SH_C0 * c(0);
-
     let x = dir.x;
     let y = dir.y;
     let z = dir.z;
-    rgb = rgb - SH_C1 * y * c(1) + SH_C1 * z * c(2) - SH_C1 * x * c(3);
+
+    let mut rgb = SH_C0 * c(0);
+
+    rgb = rgb
+        - SH_C1 * y * c(1)
+        + SH_C1 * z * c(2)
+        - SH_C1 * x * c(3);
 
     let xx = x * x;
     let yy = y * y;
@@ -77,114 +77,419 @@ fn eval_sh(sh: &SplatSh, dir: Vec3) -> Vec3 {
         + SH_C3_0 * y * (3.0 * xx - yy) * c(9)
         + SH_C3_1 * xy * z * c(10)
         + SH_C3_2 * y * (4.0 * zz - xx - yy) * c(11)
-        + SH_C3_3 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy) * c(12)
-        + SH_C3_4 * x * (4.0 * zz - xx - yy) * c(13)
-        + SH_C3_5 * z * (xx - yy) * c(14)
-        + SH_C3_6 * x * (xx - 3.0 * yy) * c(15);
+        + SH_C3_3
+            * z
+            * (2.0 * zz - 3.0 * xx - 3.0 * yy)
+            * c(12)
+        + SH_C3_4
+            * x
+            * (4.0 * zz - xx - yy)
+            * c(13)
+        + SH_C3_5
+            * z
+            * (xx - yy)
+            * c(14)
+        + SH_C3_6
+            * x
+            * (xx - 3.0 * yy)
+            * c(15);
 
-    (rgb + Vec3::splat(0.5)).clamp(Vec3::ZERO, Vec3::ONE)
+    (rgb + Vec3::splat(0.5))
+        .clamp(Vec3::ZERO, Vec3::ONE)
+}
+
+fn build_covariance(splat: &GpuSplat) -> Mat3 {
+    let q = splat.rotation.normalize();
+
+    let w = q.x;
+    let x = q.y;
+    let y = q.z;
+    let z = q.w;
+
+    let rotation = Mat3::from_cols(
+        Vec3::new(
+            1.0 - 2.0 * y * y - 2.0 * z * z,
+            2.0 * x * y + 2.0 * w * z,
+            2.0 * x * z - 2.0 * w * y,
+        ),
+        Vec3::new(
+            2.0 * x * y - 2.0 * w * z,
+            1.0 - 2.0 * x * x - 2.0 * z * z,
+            2.0 * y * z + 2.0 * w * x,
+        ),
+        Vec3::new(
+            2.0 * x * z + 2.0 * w * y,
+            2.0 * y * z - 2.0 * w * x,
+            1.0 - 2.0 * x * x - 2.0 * y * y,
+        ),
+    );
+
+    let sigma = Vec3::new(
+        unsafe {
+            core::intrinsics::expf32(splat.scale.x)
+        },
+        unsafe {
+            core::intrinsics::expf32(splat.scale.y)
+        },
+        unsafe {
+            core::intrinsics::expf32(splat.scale.z)
+        },
+    );
+
+    let scale =
+        Mat3::from_diagonal(sigma);
+
+    let rs =
+        rotation * scale;
+
+    let covariance =
+        rs * rs.transpose();
+
+    let flip =
+        Mat3::from_diagonal(
+            Vec3::new(
+                1.0,
+                -1.0,
+                1.0,
+            ),
+        );
+
+    flip * covariance * flip
 }
 
 #[spirv(vertex)]
 pub fn vs_main(
-    #[spirv(location = 0)] quad_offset: Vec2,
-    #[spirv(location = 1)] splat_position: Vec3,
-    #[spirv(instance_index)] instance_index: i32,
-    #[spirv(uniform, descriptor_set = 0, binding = 0)] uniforms: &Uniforms,
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 1)] sh_coeffs: &[SplatSh],
-    #[spirv(storage_buffer, descriptor_set = 0, binding = 2)] covariances: &[SplatCov],
-    #[spirv(position)] clip_pos: &mut Vec4,
-    #[spirv(location = 0)] out_color: &mut Vec4,
-    #[spirv(location = 1)] out_local: &mut Vec2,
+    #[spirv(location = 0)]
+    quad_offset: Vec2,
+
+    #[spirv(instance_index)]
+    instance_index: i32,
+
+    #[spirv(
+        uniform,
+        descriptor_set = 0,
+        binding = 0
+    )]
+    uniforms: &Uniforms,
+
+    #[spirv(
+        storage_buffer,
+        descriptor_set = 0,
+        binding = 1
+    )]
+    sh_coeffs: &[SplatSh],
+
+    #[spirv(
+        storage_buffer,
+        descriptor_set = 0,
+        binding = 2
+    )]
+    splats: &[GpuSplat],
+
+    #[spirv(
+        storage_buffer,
+        descriptor_set = 0,
+        binding = 3
+    )]
+    sorted_indices: &[u32],
+
+    #[spirv(position)]
+    clip_pos: &mut Vec4,
+
+    #[spirv(location = 0)]
+    out_color: &mut Vec4,
+
+    #[spirv(location = 1)]
+    out_local: &mut Vec2,
 ) {
-    let idx = instance_index as usize;
+    let idx =
+        sorted_indices[instance_index as usize]
+            as usize;
 
-    let world_pos = uniforms.model * splat_position.extend(1.0);
-    let view_pos = uniforms.view * world_pos;
-    let clip_center = uniforms.proj * view_pos;
+    let splat =
+        &splats[idx];
 
-    let dir = (world_pos.truncate() - uniforms.camera_pos.truncate()).normalize();
-    let rgb = eval_sh(&sh_coeffs[idx], dir);
+    let position =
+        splat.centroid_opacity.truncate();
 
-    let sigma = cov_to_mat3(&covariances[idx]);
+    let world_pos =
+        uniforms.model
+            * position.extend(1.0);
 
-    let m = Mat3::from_cols(
-        uniforms.view.x_axis.truncate(),
-        uniforms.view.y_axis.truncate(),
-        uniforms.view.z_axis.truncate(),
-    );
-    let sigma_eye = m * sigma * m.transpose();
+    let view_pos =
+        uniforms.view
+            * world_pos;
 
-    let viewport_w = uniforms.viewport.x;
-    let viewport_h = uniforms.viewport.y;
+    let clip_center =
+        uniforms.proj
+            * view_pos;
 
-    let fx = viewport_w * uniforms.proj.x_axis.x * 0.5;
-    let fy = viewport_h * uniforms.proj.y_axis.y * 0.5;
+    let viewport_w =
+        uniforms.viewport.x;
 
-    let tx = view_pos.x;
-    let ty = view_pos.y;
-    let tz = (-view_pos.z).max(1e-4);
-    let tz2 = tz * tz;
+    let viewport_h =
+        uniforms.viewport.y;
 
-    // Jacobian of the perspective projection, linearized at the eye-space
-    // centroid (Zwicker et al. 2001, EWA Volume Splatting).
-    let j = Mat3::from_cols(
-        Vec3::new(fx / tz, 0.0, 0.0),
-        Vec3::new(0.0, fy / tz, 0.0),
-        Vec3::new(-fx * tx / tz2, -fy * ty / tz2, 0.0),
-    );
+    if clip_center.w <= 0.0
+        || view_pos.z >= -0.001
+        || viewport_w <= 0.0
+        || viewport_h <= 0.0
+    {
+        *clip_pos =
+            Vec4::new(
+                2.0,
+                2.0,
+                2.0,
+                1.0,
+            );
 
-    let sigma_screen_full = j * sigma_eye * j.transpose();
+        *out_color =
+            Vec4::ZERO;
 
-    // Top-left 2x2 block is the screen-space covariance. +0.3 on the
-    // diagonal is a small low-pass filter so sub-pixel splats don't
-    // vanish/flicker — same trick the reference rasterizer uses.
-    let a = sigma_screen_full.x_axis.x + 0.3;
-    let b = sigma_screen_full.y_axis.x;
-    let c = sigma_screen_full.y_axis.y + 0.3;
+        *out_local =
+            quad_offset;
 
-    // Eigen-decomposition of the 2x2 covariance: eigenvalues give the
-    // ellipse's variances along its axes, eigenvectors give orientation.
-    let mid = 0.5 * (a + c);
-    let discriminant = (mid * mid - (a * c - b * b)).max(0.1);
-    let radius = unsafe { core::intrinsics::sqrtf32(discriminant) };
-    let lambda1 = mid + radius;
-    let lambda2 = (mid - radius).max(0.0);
+        return;
+    }
 
-    let eig_dir = if b.abs() > 1e-6 {
-        Vec2::new(b, lambda1 - a).normalize()
-    } else if a >= c {
-        Vec2::new(1.0, 0.0)
-    } else {
-        Vec2::new(0.0, 1.0)
-    };
-    let minor_dir = Vec2::new(-eig_dir.y, eig_dir.x);
+    let direction =
+        (
+            world_pos.truncate()
+                - uniforms.camera_pos.truncate()
+        )
+            .normalize();
 
-    // 3 standard deviations covers ~99% of the Gaussian's mass; that's the
-    // quad's half-extent along each axis.
-    let major_axis = eig_dir * (3.0 * unsafe { core::intrinsics::sqrtf32(lambda1) });
-    let minor_axis = minor_dir * (3.0 * unsafe { core::intrinsics::sqrtf32(lambda2) });
+    let rgb =
+        eval_sh(
+            &sh_coeffs[idx],
+            direction,
+        );
 
-    let pixel_offset = major_axis * quad_offset.x + minor_axis * quad_offset.y;
-    let ndc_offset = Vec2::new(
-        pixel_offset.x / (viewport_w * 0.5),
-        pixel_offset.y / (viewport_h * 0.5),
-    );
+    let covariance =
+        build_covariance(splat);
 
-    *clip_pos = clip_center + Vec4::new(ndc_offset.x, ndc_offset.y, 0.0, 0.0) * clip_center.w;
+    let fx =
+        uniforms.proj.x_axis.x
+            * viewport_w
+            * 0.5;
 
-    *out_color = rgb.extend(1.0);
-    *out_local = quad_offset;
+    let fy =
+        uniforms.proj.y_axis.y
+            * viewport_h
+            * 0.5;
+
+    let z =
+        view_pos.z;
+
+    let z2 =
+        z * z;
+
+    let jacobian =
+        Mat3::from_cols(
+            Vec3::new(
+                -fx / z,
+                0.0,
+                0.0,
+            ),
+            Vec3::new(
+                0.0,
+                -fy / z,
+                0.0,
+            ),
+            Vec3::new(
+                fx * view_pos.x / z2,
+                fy * view_pos.y / z2,
+                0.0,
+            ),
+        );
+
+    let view_linear =
+        Mat3::from_cols(
+            uniforms.view.x_axis.truncate(),
+            uniforms.view.y_axis.truncate(),
+            uniforms.view.z_axis.truncate(),
+        );
+
+    let transform =
+        jacobian * view_linear;
+
+    let covariance_2d =
+        transform
+            * covariance
+            * transform.transpose();
+
+    let a =
+        covariance_2d.x_axis.x + 0.3;
+
+    let b =
+        covariance_2d.y_axis.x;
+
+    let d =
+        covariance_2d.y_axis.y + 0.3;
+
+    let determinant =
+        a * d - b * b;
+
+    let mid =
+        0.5 * (a + d);
+
+    let radius =
+        unsafe {
+            core::intrinsics::sqrtf32(
+                (
+                    mid * mid
+                        - determinant
+                )
+                    .max(0.0),
+            )
+        };
+
+    let lambda1 =
+        (mid + radius)
+            .max(0.01);
+
+    let lambda2 =
+        (mid - radius)
+            .max(0.01);
+
+    let axis_direction_1 =
+        if b.abs() > 0.00001 {
+            Vec2::new(
+                b,
+                lambda1 - a,
+            )
+                .normalize()
+        } else if a >= d {
+            Vec2::new(
+                1.0,
+                0.0,
+            )
+        } else {
+            Vec2::new(
+                0.0,
+                1.0,
+            )
+        };
+
+    let axis_direction_2 =
+        Vec2::new(
+            -axis_direction_1.y,
+            axis_direction_1.x,
+        );
+
+    let axis1 =
+        axis_direction_1
+            * (
+                3.0
+                    * unsafe {
+                        core::intrinsics::sqrtf32(
+                            lambda1,
+                        )
+                    }
+            );
+
+    let axis2 =
+        axis_direction_2
+            * (
+                3.0
+                    * unsafe {
+                        core::intrinsics::sqrtf32(
+                            lambda2,
+                        )
+                    }
+            );
+
+    let pixel_offset =
+        quad_offset.x * axis1
+            + quad_offset.y * axis2;
+
+    let ndc_offset =
+        Vec2::new(
+            pixel_offset.x
+                / (viewport_w * 0.5),
+            pixel_offset.y
+                / (viewport_h * 0.5),
+        );
+
+    let ndc =
+        clip_center.truncate()
+            / clip_center.w;
+
+    *clip_pos =
+        Vec4::new(
+            ndc.x + ndc_offset.x,
+            ndc.y + ndc_offset.y,
+            ndc.z,
+            1.0,
+        );
+
+    let opacity =
+        1.0
+            / (
+                1.0
+                    + unsafe {
+                        core::intrinsics::expf32(
+                            -splat.centroid_opacity.w,
+                        )
+                    }
+            );
+
+    *out_color =
+        Vec4::new(
+            rgb.x,
+            rgb.y,
+            rgb.z,
+            opacity,
+        );
+
+    *out_local =
+        quad_offset;
 }
 
 #[spirv(fragment)]
 pub fn fs_main(
-    #[spirv(location = 0)] in_color: Vec4,
-    #[spirv(location = 1)] in_local: Vec2,
+    #[spirv(location = 0)]
+    in_color: Vec4,
+
+    #[spirv(location = 1)]
+    in_local: Vec2,
+
     frag_color: &mut Vec4,
 ) {
-    let d = in_local * 3.0;
-    let power = -0.5 * d.dot(d);
-    let alpha = unsafe { core::intrinsics::expf32(power) };
-    *frag_color = Vec4::new(in_color.x, in_color.y, in_color.z, in_color.w * alpha);
+    let power =
+        -0.5
+            * 3.0
+            * 3.0
+            * in_local.dot(in_local);
+
+    if power < -9.0 {
+        *frag_color =
+            Vec4::ZERO;
+        return;
+    }
+
+    let alpha =
+        (
+            in_color.w
+                * unsafe {
+                    core::intrinsics::expf32(
+                        power,
+                    )
+                }
+        )
+            .min(0.99);
+
+    if alpha < 0.001 {
+        *frag_color =
+            Vec4::ZERO;
+        return;
+    }
+
+    *frag_color =
+        Vec4::new(
+            in_color.x,
+            in_color.y,
+            in_color.z,
+            alpha,
+        );
 }

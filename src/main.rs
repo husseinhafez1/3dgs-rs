@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use bytemuck::{cast_slice, Pod, Zeroable};
-use glam::{Mat3, Mat4, Quat, Vec3};
+use glam::{Mat4, Vec3};
 use pollster::block_on;
 use wgpu::util::DeviceExt;
 use winit::keyboard::KeyCode;
@@ -13,16 +13,11 @@ mod ply;
 mod window;
 
 use camera::{Camera, CameraMovement};
+use ply::SplatSortEntry;
 use window::{AppWindow, WindowConfig, WindowHandler};
 
 const SHADER_SPV: &[u8] = include_bytes!(env!("SHADER_SPV_PATH"));
 const PORCUPINE_PLY: &str = "models/tomatoes/scene.ply";
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct Vertex {
-    position: [f32; 3],
-}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -31,10 +26,18 @@ struct QuadVertex {
 }
 
 const QUAD_VERTICES: [QuadVertex; 4] = [
-    QuadVertex { offset: [-1.0, -1.0] },
-    QuadVertex { offset: [1.0, -1.0] },
-    QuadVertex { offset: [-1.0, 1.0] },
-    QuadVertex { offset: [1.0, 1.0] },
+    QuadVertex {
+        offset: [-1.0, -1.0],
+    },
+    QuadVertex {
+        offset: [1.0, -1.0],
+    },
+    QuadVertex {
+        offset: [-1.0, 1.0],
+    },
+    QuadVertex {
+        offset: [1.0, 1.0],
+    },
 ];
 
 #[repr(C)]
@@ -55,24 +58,10 @@ struct SplatSh {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct SplatCov {
-    row0: [f32; 4],
-    row1: [f32; 4],
-    row2: [f32; 4],
-}
-
-fn build_covariance(scale: [f32; 3], rotation: [f32; 4]) -> Mat3 {
-    let q = Quat::from_xyzw(rotation[1], rotation[2], rotation[3], rotation[0]).normalize();
-    let r = Mat3::from_quat(q);
-
-    let s = Mat3::from_cols(
-        Vec3::new(scale[0].exp(), 0.0, 0.0),
-        Vec3::new(0.0, scale[1].exp(), 0.0),
-        Vec3::new(0.0, 0.0, scale[2].exp()),
-    );
-
-    let rs = r * s;
-    rs * rs.transpose()
+struct GpuSplat {
+    centroid_opacity: [f32; 4],
+    scale: [f32; 4],
+    rotation: [f32; 4],
 }
 
 struct WgpuState {
@@ -82,10 +71,15 @@ struct WgpuState {
     config: wgpu::SurfaceConfiguration,
     render_pipeline: wgpu::RenderPipeline,
     quad_vertex_buffer: wgpu::Buffer,
-    vertex_buffer: wgpu::Buffer,
-    vertex_count: u32,
     uniform_buffer: wgpu::Buffer,
+    sorted_index_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    splat_count: u32,
+    splat_data: Vec<GpuSplat>,
+    sort_entries: Vec<SplatSortEntry>,
+    sorted_indices: Vec<u32>,
+    last_sort_view: Option<Mat4>,
+    last_sort_model: Option<Mat4>,
 }
 
 impl WgpuState {
@@ -115,6 +109,7 @@ impl WgpuState {
             .expect("NO GPU ADAPTER FOUND");
 
         let adapter_limits = adapter.limits();
+
         let required_limits = wgpu::Limits {
             max_buffer_size: adapter_limits.max_buffer_size,
             max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
@@ -134,11 +129,12 @@ impl WgpuState {
             .expect("FAILED TO GET DEVICE");
 
         let surface_caps = surface.get_capabilities(&adapter);
+
         let surface_format = surface_caps
             .formats
             .iter()
             .copied()
-            .find(|f| f.is_srgb())
+            .find(|format| format.is_srgb())
             .unwrap_or(surface_caps.formats[0]);
 
         let config = wgpu::SurfaceConfiguration {
@@ -152,204 +148,233 @@ impl WgpuState {
             desired_maximum_frame_latency: 2,
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
+
         surface.configure(&device, &config);
 
-        let scene = ply::load_ply(PORCUPINE_PLY).expect("failed to load porcupine ply");
-        println!("loaded {} splats from {}", scene.splats.len(), PORCUPINE_PLY);
+        let scene =
+            ply::load_ply(PORCUPINE_PLY).expect("failed to load Gaussian splat PLY");
 
-        let mut min = [f32::MAX; 3];
-        let mut max = [f32::MIN; 3];
+        println!(
+            "loaded {} splats from {}",
+            scene.splats.len(),
+            PORCUPINE_PLY
+        );
+
+        let splat_count = scene.splats.len().min(u32::MAX as usize) as u32;
+
+        let mut splat_data = Vec::with_capacity(scene.splats.len());
+        let mut sh_data = Vec::with_capacity(scene.splats.len());
+
         for splat in &scene.splats {
-            for i in 0..3 {
-                min[i] = min[i].min(splat.centroid[i]);
-                max[i] = max[i].max(splat.centroid[i]);
+            splat_data.push(GpuSplat {
+                centroid_opacity: [
+                    splat.centroid[0],
+                    -splat.centroid[1],
+                    splat.centroid[2],
+                    splat.opacity,
+                ],
+                scale: [
+                    splat.scale[0],
+                    splat.scale[1],
+                    splat.scale[2],
+                    0.0,
+                ],
+                rotation: splat.rotation,
+            });
+
+            let mut coeffs = [[0.0f32; 4]; 16];
+
+            for i in 0..16 {
+                let base = i * 3;
+
+                coeffs[i] = [
+                    splat.sh[base],
+                    splat.sh[base + 1],
+                    splat.sh[base + 2],
+                    0.0,
+                ];
             }
+
+            sh_data.push(SplatSh { coeffs });
         }
 
-        let center = [
-            (min[0] + max[0]) * 0.5,
-            (min[1] + max[1]) * 0.5,
-            (min[2] + max[2]) * 0.5,
-        ];
-        let max_extent = (max[0] - min[0]).max(max[1] - min[1]).max(max[2] - min[2]);
-        let scale = if max_extent > 0.0 { 1.8 / max_extent } else { 1.0 };
+        let quad_vertex_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("quad_vertex_buffer"),
+                contents: cast_slice(&QUAD_VERTICES),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
 
-        let (sh_data, cov_data): (Vec<SplatSh>, Vec<SplatCov>) = scene
-            .splats
-            .iter()
-            .map(|splat| {
-                let mut coeffs = [[0.0f32; 4]; 16];
-                for i in 0..16 {
-                    let base = i * 3;
-                    coeffs[i] = [splat.sh[base], splat.sh[base + 1], splat.sh[base + 2], 0.0];
-                }
+        let sh_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("sh_buffer"),
+                contents: cast_slice(&sh_data),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
 
-                let sigma = build_covariance(splat.scale, splat.rotation);
-                let c = sigma.to_cols_array_2d();
-                let cov = SplatCov {
-                    row0: [c[0][0], c[1][0], c[2][0], 0.0],
-                    row1: [c[0][1], c[1][1], c[2][1], 0.0],
-                    row2: [c[0][2], c[1][2], c[2][2], 0.0],
-                };
+        let splat_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("splat_buffer"),
+                contents: cast_slice(&splat_data),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
 
-                (SplatSh { coeffs }, cov)
-            })
-            .unzip();
+        let sorted_indices: Vec<u32> = (0..splat_count).collect();
 
-        let vertices: Vec<Vertex> = scene
-            .splats
-            .into_iter()
-            .map(|splat| Vertex {
-                position: [
-                    (splat.centroid[0] - center[0]) * scale,
-                    -(splat.centroid[1] - center[1]) * scale,
-                    (splat.centroid[2] - center[2]) * scale,
+        let sorted_index_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("sorted_index_buffer"),
+                contents: cast_slice(&sorted_indices),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            });
+
+        let uniform_buffer =
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("uniform_buffer"),
+                size: std::mem::size_of::<Uniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+
+        let bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("splat_bind_group_layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage {
+                                read_only: true,
+                            },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage {
+                                read_only: true,
+                            },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage {
+                                read_only: true,
+                            },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
                 ],
-            })
-            .collect();
+            });
 
-        let vertex_count = vertices.len().min(u32::MAX as usize) as u32;
-        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("vertex_buffer"),
-            contents: cast_slice(&vertices),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-
-        let quad_vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("quad_vertex_buffer"),
-            contents: cast_slice(&QUAD_VERTICES),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-
-        let sh_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("sh_buffer"),
-            contents: cast_slice(&sh_data),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-
-        let cov_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("cov_buffer"),
-            contents: cast_slice(&cov_data),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-
-        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("uniform_buffer"),
-            size: std::mem::size_of::<Uniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("uniform_bind_group_layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+        let bind_group =
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("splat_bind_group"),
+                layout: &bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform_buffer.as_entire_binding(),
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: sh_buffer.as_entire_binding(),
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: splat_buffer.as_entire_binding(),
                     },
-                    count: None,
-                },
-            ],
-        });
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: sorted_index_buffer.as_entire_binding(),
+                    },
+                ],
+            });
 
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("uniform_bind_group"),
-            layout: &bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: sh_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: cov_buffer.as_entire_binding(),
-                },
-            ],
-        });
+        let pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("pipeline_layout"),
+                bind_group_layouts: &[Some(&bind_group_layout)],
+                immediate_size: 0,
+            });
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("pipeline_layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
+        let shader_module =
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("shader_module"),
+                source: wgpu::util::make_spirv(SHADER_SPV),
+            });
 
-        let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("shader_module"),
-            source: wgpu::util::make_spirv(SHADER_SPV),
-        });
+        let render_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("render_pipeline"),
+                layout: Some(&pipeline_layout),
 
-        let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("render_pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader_module,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<QuadVertex>() as wgpu::BufferAddress,
+                vertex: wgpu::VertexState {
+                    module: &shader_module,
+                    entry_point: Some("vs_main"),
+                    compilation_options:
+                        wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride:
+                            std::mem::size_of::<QuadVertex>() as wgpu::BufferAddress,
                         step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x2],
-                    }),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: std::mem::size_of::<Vertex>() as wgpu::BufferAddress,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![1 => Float32x3],
-                    }),
-                ],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader_module,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: config.format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+                        attributes: &wgpu::vertex_attr_array![
+                            0 => Float32x2
+                        ],
+                    })],
+                },
+
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader_module,
+                    entry_point: Some("fs_main"),
+                    compilation_options:
+                        wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: config.format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    unclipped_depth: false,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+
+                depth_stencil: None,
+
+                multisample: wgpu::MultisampleState::default(),
+
+                multiview_mask: None,
+                cache: None,
+            });
 
         Self {
             surface,
@@ -358,10 +383,15 @@ impl WgpuState {
             config,
             render_pipeline,
             quad_vertex_buffer,
-            vertex_buffer,
-            vertex_count,
             uniform_buffer,
+            sorted_index_buffer,
             bind_group,
+            splat_count,
+            splat_data,
+            sort_entries: Vec::with_capacity(splat_count as usize),
+            sorted_indices,
+            last_sort_view: None,
+            last_sort_model: None,
         }
     }
 
@@ -369,86 +399,234 @@ impl WgpuState {
         if width == 0 || height == 0 {
             return;
         }
+
         self.config.width = width;
         self.config.height = height;
-        self.surface.configure(&self.device, &self.config);
+
+        self.surface.configure(
+            &self.device,
+            &self.config,
+        );
     }
 
-    fn update_uniforms(&self, camera: &Camera, model: Mat4) {
-        let width = self.config.width.max(1) as f32;
-        let height = self.config.height.max(1) as f32;
-        let aspect = width / height;
-        let projection = Mat4::perspective_rh(camera.zoom.to_radians(), aspect, 0.1, 100.0);
-        let view = camera.view_matrix();
+    fn sort_splats(
+        &mut self,
+        view: Mat4,
+        model: Mat4,
+    ) {
+        if self.last_sort_view == Some(view)
+            && self.last_sort_model == Some(model)
+        {
+            return;
+        }
+
+        self.last_sort_view = Some(view);
+        self.last_sort_model = Some(model);
+
+        self.sort_entries.clear();
+
+        for (index, splat) in self.splat_data.iter().enumerate() {
+            let position = Vec3::new(
+                splat.centroid_opacity[0],
+                splat.centroid_opacity[1],
+                splat.centroid_opacity[2],
+            );
+
+            let camera_position =
+                view * model * position.extend(1.0);
+
+            self.sort_entries.push(SplatSortEntry {
+                camera_z: camera_position.z,
+                splat_index: index,
+            });
+        }
+
+        self.sort_entries.sort_unstable_by(|a, b| {
+            a.camera_z.total_cmp(&b.camera_z)
+        });
+
+        self.sorted_indices.clear();
+
+        self.sorted_indices.extend(
+            self.sort_entries
+                .iter()
+                .map(|entry| entry.splat_index as u32),
+        );
+
+        self.queue.write_buffer(
+            &self.sorted_index_buffer,
+            0,
+            cast_slice(&self.sorted_indices),
+        );
+    }
+
+    fn update_uniforms(
+        &mut self,
+        camera: &Camera,
+        model: Mat4,
+    ) {
+        let width =
+            self.config.width.max(1) as f32;
+
+        let height =
+            self.config.height.max(1) as f32;
+
+        let aspect =
+            width / height;
+
+        let projection =
+            Mat4::perspective_rh(
+                camera.zoom.to_radians(),
+                aspect,
+                0.01,
+                100.0,
+            );
+
+        let view =
+            camera.view_matrix();
+
+        self.sort_splats(
+            view,
+            model,
+        );
+
         let uniforms = Uniforms {
             model: model.to_cols_array_2d(),
             view: view.to_cols_array_2d(),
             proj: projection.to_cols_array_2d(),
-            camera_pos: [camera.position.x, camera.position.y, camera.position.z, 0.0],
-            viewport: [width, height, 0.0, 0.0],
+            camera_pos: [
+                camera.position.x,
+                camera.position.y,
+                camera.position.z,
+                0.0,
+            ],
+            viewport: [
+                width,
+                height,
+                0.0,
+                0.0,
+            ],
         };
-        self.queue
-            .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+
+        self.queue.write_buffer(
+            &self.uniform_buffer,
+            0,
+            bytemuck::bytes_of(&uniforms),
+        );
     }
 
     fn render(&self) {
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                self.surface.configure(&self.device, &self.config);
-                frame
-            }
-            wgpu::CurrentSurfaceTexture::Outdated => {
-                self.surface.configure(&self.device, &self.config);
-                return;
-            }
-            wgpu::CurrentSurfaceTexture::Timeout
-            | wgpu::CurrentSurfaceTexture::Occluded
-            | wgpu::CurrentSurfaceTexture::Validation => return,
-            wgpu::CurrentSurfaceTexture::Lost => return,
-        };
+        let frame =
+            match self.surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(frame) => {
+                    frame
+                }
 
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
+                wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                    self.surface.configure(
+                        &self.device,
+                        &self.config,
+                    );
 
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("render_encoder"),
-            });
+                    frame
+                }
+
+                wgpu::CurrentSurfaceTexture::Outdated => {
+                    self.surface.configure(
+                        &self.device,
+                        &self.config,
+                    );
+
+                    return;
+                }
+
+                wgpu::CurrentSurfaceTexture::Timeout
+                | wgpu::CurrentSurfaceTexture::Occluded
+                | wgpu::CurrentSurfaceTexture::Validation => {
+                    return;
+                }
+
+                wgpu::CurrentSurfaceTexture::Lost => {
+                    return;
+                }
+            };
+
+        let view =
+            frame.texture.create_view(
+                &wgpu::TextureViewDescriptor::default(),
+            );
+
+        let mut encoder =
+            self.device.create_command_encoder(
+                &wgpu::CommandEncoderDescriptor {
+                    label: Some("render_encoder"),
+                },
+            );
 
         {
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("render_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.02,
-                            g: 0.02,
-                            b: 0.03,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
+            let mut render_pass =
+                encoder.begin_render_pass(
+                    &wgpu::RenderPassDescriptor {
+                        label: Some("render_pass"),
 
-            render_pass.set_pipeline(&self.render_pipeline);
-            render_pass.set_bind_group(0, &self.bind_group, &[]);
-            render_pass.set_vertex_buffer(0, self.quad_vertex_buffer.slice(..));
-            render_pass.set_vertex_buffer(1, self.vertex_buffer.slice(..));
-            render_pass.draw(0..4, 0..self.vertex_count);
+                        color_attachments: &[Some(
+                            wgpu::RenderPassColorAttachment {
+                                view: &view,
+                                depth_slice: None,
+                                resolve_target: None,
+
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(
+                                        wgpu::Color {
+                                            r: 0.02,
+                                            g: 0.02,
+                                            b: 0.03,
+                                            a: 1.0,
+                                        },
+                                    ),
+
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            },
+                        )],
+
+                        depth_stencil_attachment: None,
+
+                        timestamp_writes: None,
+
+                        occlusion_query_set: None,
+
+                        multiview_mask: None,
+                    },
+                );
+
+            render_pass.set_pipeline(
+                &self.render_pipeline,
+            );
+
+            render_pass.set_bind_group(
+                0,
+                &self.bind_group,
+                &[],
+            );
+
+            render_pass.set_vertex_buffer(
+                0,
+                self.quad_vertex_buffer.slice(..),
+            );
+
+            render_pass.draw(
+                0..4,
+                0..self.splat_count,
+            );
         }
 
-        self.queue.submit(std::iter::once(encoder.finish()));
+        self.queue.submit(
+            std::iter::once(
+                encoder.finish(),
+            ),
+        );
+
         self.queue.present(frame);
     }
 }
@@ -461,51 +639,138 @@ struct App {
 
 impl App {
     fn new() -> Self {
+        let mut camera = Camera::default();
+
+        camera.position =
+            Vec3::new(
+                0.0,
+                0.15,
+                0.4,
+            );
+
+        let front =
+            Vec3::new(
+                0.0,
+                -0.25,
+                -1.0,
+            )
+                .normalize();
+
+        camera.front = front;
+
+        camera.pitch =
+            front.y
+                .asin()
+                .to_degrees();
+
+        camera.yaw =
+            front.z
+                .atan2(front.x)
+                .to_degrees();
+
         Self {
             state: None,
-            camera: Camera::default(),
+            camera,
             held_keys: HashSet::new(),
         }
     }
 }
 
 impl WindowHandler for App {
-    fn init(&mut self, window: Arc<Window>) {
-        self.state = Some(block_on(WgpuState::new(window)));
+    fn init(
+        &mut self,
+        window: Arc<Window>,
+    ) {
+        self.state =
+            Some(
+                block_on(
+                    WgpuState::new(window),
+                ),
+            );
     }
 
-    fn resized(&mut self, width: u32, height: u32) {
-        if let Some(state) = &mut self.state {
-            state.resize(width, height);
+    fn resized(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) {
+        if let Some(state) =
+            &mut self.state
+        {
+            state.resize(
+                width,
+                height,
+            );
         }
     }
 
-    fn update(&mut self, dt: f32) {
-        if self.held_keys.contains(&KeyCode::KeyW) {
-            self.camera.process_keyboard(CameraMovement::Forward, dt);
-        }
-        if self.held_keys.contains(&KeyCode::KeyS) {
-            self.camera.process_keyboard(CameraMovement::Backward, dt);
-        }
-        if self.held_keys.contains(&KeyCode::KeyA) {
-            self.camera.process_keyboard(CameraMovement::Left, dt);
-        }
-        if self.held_keys.contains(&KeyCode::KeyD) {
-            self.camera.process_keyboard(CameraMovement::Right, dt);
+    fn update(
+        &mut self,
+        dt: f32,
+    ) {
+        if self
+            .held_keys
+            .contains(&KeyCode::KeyW)
+        {
+            self.camera.process_keyboard(
+                CameraMovement::Forward,
+                dt,
+            );
         }
 
-        if let Some(state) = &self.state {
-            state.update_uniforms(&self.camera, Mat4::IDENTITY);
+        if self
+            .held_keys
+            .contains(&KeyCode::KeyS)
+        {
+            self.camera.process_keyboard(
+                CameraMovement::Backward,
+                dt,
+            );
+        }
+
+        if self
+            .held_keys
+            .contains(&KeyCode::KeyA)
+        {
+            self.camera.process_keyboard(
+                CameraMovement::Left,
+                dt,
+            );
+        }
+
+        if self
+            .held_keys
+            .contains(&KeyCode::KeyD)
+        {
+            self.camera.process_keyboard(
+                CameraMovement::Right,
+                dt,
+            );
+        }
+
+        if let Some(state) =
+            &mut self.state
+        {
+            state.update_uniforms(
+                &self.camera,
+                Mat4::IDENTITY,
+            );
         }
     }
 
     fn redraw(&mut self) {
-        if let Some(state) = &self.state {
+        if let Some(state) =
+            &self.state
+        {
             state.render();
         }
     }
 
-    fn keyboard_input(&mut self, key: KeyCode, pressed: bool) {
+    fn keyboard_input(
+        &mut self,
+        key: KeyCode,
+        pressed: bool,
+    ) {
         if pressed {
             self.held_keys.insert(key);
         } else {
@@ -513,16 +778,32 @@ impl WindowHandler for App {
         }
     }
 
-    fn mouse_motion(&mut self, dx: f64, dy: f64) {
-        self.camera
-            .process_mouse_movement(dx as f32, -dy as f32, true);
+    fn mouse_motion(
+        &mut self,
+        dx: f64,
+        dy: f64,
+    ) {
+        self.camera.process_mouse_movement(
+            dx as f32,
+            -dy as f32,
+            true,
+        );
     }
 
-    fn mouse_wheel(&mut self, delta_y: f32) {
-        self.camera.process_mouse_scroll(delta_y);
+    fn mouse_wheel(
+        &mut self,
+        delta_y: f32,
+    ) {
+        self.camera.process_mouse_scroll(
+            delta_y,
+        );
     }
 }
 
 fn main() {
-    AppWindow::new(WindowConfig::default(), App::new()).run();
+    AppWindow::new(
+        WindowConfig::default(),
+        App::new(),
+    )
+    .run();
 }
