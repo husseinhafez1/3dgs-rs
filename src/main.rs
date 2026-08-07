@@ -13,11 +13,12 @@ mod ply;
 mod window;
 
 use camera::{Camera, CameraMovement};
-use ply::SplatSortEntry;
 use window::{AppWindow, WindowConfig, WindowHandler};
 
 const SHADER_SPV: &[u8] = include_bytes!(env!("SHADER_SPV_PATH"));
-const PORCUPINE_PLY: &str = "models/tomatoes/scene.ply";
+const PORCUPINE_PLY: &str = "models/porcupine/Fisher_and_Porcupine_point_cloud.ply";
+
+const DEPTH_BINS: usize = 2048;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -74,12 +75,22 @@ struct WgpuState {
     uniform_buffer: wgpu::Buffer,
     sorted_index_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+
     splat_count: u32,
-    splat_data: Vec<GpuSplat>,
-    sort_entries: Vec<SplatSortEntry>,
+    visible_count: u32,
+
+    positions: Vec<Vec3>,
+    visible_indices: Vec<u32>,
+    visible_depths: Vec<f32>,
     sorted_indices: Vec<u32>,
-    last_sort_view: Option<Mat4>,
-    last_sort_model: Option<Mat4>,
+
+    bin_counts: Vec<u32>,
+    bin_offsets: Vec<u32>,
+    bin_write_offsets: Vec<u32>,
+
+    last_camera_position: Vec3,
+    last_camera_front: Vec3,
+    sort_counter: u32,
 }
 
 impl WgpuState {
@@ -164,13 +175,22 @@ impl WgpuState {
 
         let mut splat_data = Vec::with_capacity(scene.splats.len());
         let mut sh_data = Vec::with_capacity(scene.splats.len());
+        let mut positions = Vec::with_capacity(scene.splats.len());
 
         for splat in &scene.splats {
+            let position = Vec3::new(
+                splat.centroid[0],
+                splat.centroid[1],
+                splat.centroid[2],
+            );
+
+            positions.push(position);
+
             splat_data.push(GpuSplat {
                 centroid_opacity: [
-                    splat.centroid[0],
-                    -splat.centroid[1],
-                    splat.centroid[2],
+                    position.x,
+                    position.y,
+                    position.z,
                     splat.opacity,
                 ],
                 scale: [
@@ -369,9 +389,7 @@ impl WgpuState {
                 },
 
                 depth_stencil: None,
-
                 multisample: wgpu::MultisampleState::default(),
-
                 multiview_mask: None,
                 cache: None,
             });
@@ -386,16 +404,31 @@ impl WgpuState {
             uniform_buffer,
             sorted_index_buffer,
             bind_group,
+
             splat_count,
-            splat_data,
-            sort_entries: Vec::with_capacity(splat_count as usize),
+            visible_count: splat_count,
+
+            positions,
+
+            visible_indices: Vec::with_capacity(splat_count as usize),
+            visible_depths: Vec::with_capacity(splat_count as usize),
             sorted_indices,
-            last_sort_view: None,
-            last_sort_model: None,
+
+            bin_counts: vec![0; DEPTH_BINS],
+            bin_offsets: vec![0; DEPTH_BINS],
+            bin_write_offsets: vec![0; DEPTH_BINS],
+
+            last_camera_position: Vec3::splat(f32::INFINITY),
+            last_camera_front: Vec3::ZERO,
+            sort_counter: 0,
         }
     }
 
-    fn resize(&mut self, width: u32, height: u32) {
+    fn resize(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) {
         if width == 0 || height == 0 {
             return;
         }
@@ -409,54 +442,231 @@ impl WgpuState {
         );
     }
 
-    fn sort_splats(
+    fn maybe_sort(
         &mut self,
-        view: Mat4,
-        model: Mat4,
+        camera: &Camera,
     ) {
-        if self.last_sort_view == Some(view)
-            && self.last_sort_model == Some(model)
-        {
+        let moved =
+            camera.position.distance_squared(
+                self.last_camera_position,
+            ) > 0.000004;
+
+        let rotated =
+            camera.front.dot(
+                self.last_camera_front,
+            ) < 0.9999;
+
+        if !moved && !rotated {
             return;
         }
 
-        self.last_sort_view = Some(view);
-        self.last_sort_model = Some(model);
+        self.sort_counter += 1;
 
-        self.sort_entries.clear();
-
-        for (index, splat) in self.splat_data.iter().enumerate() {
-            let position = Vec3::new(
-                splat.centroid_opacity[0],
-                splat.centroid_opacity[1],
-                splat.centroid_opacity[2],
-            );
-
-            let camera_position =
-                view * model * position.extend(1.0);
-
-            self.sort_entries.push(SplatSortEntry {
-                camera_z: camera_position.z,
-                splat_index: index,
-            });
+        if self.sort_counter < 2 {
+            return;
         }
 
-        self.sort_entries.sort_unstable_by(|a, b| {
-            a.camera_z.total_cmp(&b.camera_z)
-        });
+        self.sort_counter = 0;
 
-        self.sorted_indices.clear();
+        self.last_camera_position =
+            camera.position;
 
-        self.sorted_indices.extend(
-            self.sort_entries
+        self.last_camera_front =
+            camera.front;
+
+        self.cull_and_bucket_sort(camera);
+    }
+
+    fn cull_and_bucket_sort(
+        &mut self,
+        camera: &Camera,
+    ) {
+        self.visible_indices.clear();
+        self.visible_depths.clear();
+
+        let camera_position =
+            camera.position;
+
+        let camera_front =
+            camera.front;
+
+        let camera_right =
+            camera.right;
+
+        let camera_up =
+            camera.up;
+
+        let width =
+            self.config.width.max(1) as f32;
+
+        let height =
+            self.config.height.max(1) as f32;
+
+        let aspect =
+            width / height;
+
+        let tan_half_y =
+            (camera.zoom.to_radians() * 0.5).tan();
+
+        let tan_half_x =
+            tan_half_y * aspect;
+
+        let mut min_depth =
+            f32::INFINITY;
+
+        let mut max_depth =
+            f32::NEG_INFINITY;
+
+        for (index, position) in
+            self.positions
                 .iter()
-                .map(|entry| entry.splat_index as u32),
+                .copied()
+                .enumerate()
+        {
+            let to_splat =
+                position - camera_position;
+
+            let depth =
+                to_splat.dot(camera_front);
+
+            if depth <= 0.001 {
+                continue;
+            }
+
+            let horizontal =
+                to_splat.dot(camera_right);
+
+            let vertical =
+                to_splat.dot(camera_up);
+
+            let horizontal_limit =
+                depth * tan_half_x * 1.15;
+
+            let vertical_limit =
+                depth * tan_half_y * 1.15;
+
+            if horizontal.abs()
+                > horizontal_limit
+            {
+                continue;
+            }
+
+            if vertical.abs()
+                > vertical_limit
+            {
+                continue;
+            }
+
+            self.visible_indices.push(
+                index as u32,
+            );
+
+            self.visible_depths.push(
+                depth,
+            );
+
+            min_depth =
+                min_depth.min(depth);
+
+            max_depth =
+                max_depth.max(depth);
+        }
+
+        let visible_count =
+            self.visible_indices.len();
+
+        self.visible_count =
+            visible_count as u32;
+
+        if visible_count == 0 {
+            return;
+        }
+
+        self.sorted_indices.resize(
+            visible_count,
+            0,
         );
+
+        self.bin_counts.fill(0);
+
+        let depth_range =
+            (max_depth - min_depth)
+                .max(1e-6);
+
+        for &depth in
+            &self.visible_depths
+        {
+            let t =
+                (depth - min_depth)
+                    / depth_range;
+
+            let bin =
+                (
+                    t
+                        * (DEPTH_BINS - 1) as f32
+                ) as usize;
+
+            let bin =
+                bin.min(
+                    DEPTH_BINS - 1,
+                );
+
+            self.bin_counts[bin] += 1;
+        }
+
+        let mut total =
+            0u32;
+
+        for bin in (0..DEPTH_BINS).rev() {
+            self.bin_offsets[bin] =
+                total;
+
+            total +=
+                self.bin_counts[bin];
+        }
+
+        self.bin_write_offsets
+            .copy_from_slice(
+                &self.bin_offsets,
+            );
+
+        for i in 0..visible_count {
+            let depth =
+                self.visible_depths[i];
+
+            let t =
+                (depth - min_depth)
+                    / depth_range;
+
+            let bin =
+                (
+                    t
+                        * (DEPTH_BINS - 1) as f32
+                ) as usize;
+
+            let bin =
+                bin.min(
+                    DEPTH_BINS - 1,
+                );
+
+            let output_index =
+                self.bin_write_offsets[bin]
+                    as usize;
+
+            self.sorted_indices[
+                output_index
+            ] =
+                self.visible_indices[i];
+
+            self.bin_write_offsets[bin] += 1;
+        }
 
         self.queue.write_buffer(
             &self.sorted_index_buffer,
             0,
-            cast_slice(&self.sorted_indices),
+            cast_slice(
+                &self.sorted_indices,
+            ),
         );
     }
 
@@ -485,44 +695,57 @@ impl WgpuState {
         let view =
             camera.view_matrix();
 
-        self.sort_splats(
-            view,
-            model,
+        self.maybe_sort(
+            camera,
         );
 
-        let uniforms = Uniforms {
-            model: model.to_cols_array_2d(),
-            view: view.to_cols_array_2d(),
-            proj: projection.to_cols_array_2d(),
-            camera_pos: [
-                camera.position.x,
-                camera.position.y,
-                camera.position.z,
-                0.0,
-            ],
-            viewport: [
-                width,
-                height,
-                0.0,
-                0.0,
-            ],
-        };
+        let uniforms =
+            Uniforms {
+                model:
+                    model.to_cols_array_2d(),
+
+                view:
+                    view.to_cols_array_2d(),
+
+                proj:
+                    projection.to_cols_array_2d(),
+
+                camera_pos: [
+                    camera.position.x,
+                    camera.position.y,
+                    camera.position.z,
+                    0.0,
+                ],
+
+                viewport: [
+                    width,
+                    height,
+                    0.0,
+                    0.0,
+                ],
+            };
 
         self.queue.write_buffer(
             &self.uniform_buffer,
             0,
-            bytemuck::bytes_of(&uniforms),
+            bytemuck::bytes_of(
+                &uniforms,
+            ),
         );
     }
 
     fn render(&self) {
         let frame =
-            match self.surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(frame) => {
-                    frame
-                }
+            match self.surface
+                .get_current_texture()
+            {
+                wgpu::CurrentSurfaceTexture::Success(
+                    frame,
+                ) => frame,
 
-                wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                wgpu::CurrentSurfaceTexture::Suboptimal(
+                    frame,
+                ) => {
                     self.surface.configure(
                         &self.device,
                         &self.config,
@@ -559,7 +782,9 @@ impl WgpuState {
         let mut encoder =
             self.device.create_command_encoder(
                 &wgpu::CommandEncoderDescriptor {
-                    label: Some("render_encoder"),
+                    label: Some(
+                        "render_encoder",
+                    ),
                 },
             );
 
@@ -567,36 +792,46 @@ impl WgpuState {
             let mut render_pass =
                 encoder.begin_render_pass(
                     &wgpu::RenderPassDescriptor {
-                        label: Some("render_pass"),
+                        label: Some(
+                            "render_pass",
+                        ),
 
-                        color_attachments: &[Some(
-                            wgpu::RenderPassColorAttachment {
-                                view: &view,
-                                depth_slice: None,
-                                resolve_target: None,
+                        color_attachments: &[
+                            Some(
+                                wgpu::RenderPassColorAttachment {
+                                    view: &view,
+                                    depth_slice: None,
+                                    resolve_target: None,
 
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(
-                                        wgpu::Color {
-                                            r: 0.02,
-                                            g: 0.02,
-                                            b: 0.03,
-                                            a: 1.0,
-                                        },
-                                    ),
+                                    ops: wgpu::Operations {
+                                        load:
+                                            wgpu::LoadOp::Clear(
+                                                wgpu::Color {
+                                                    r: 0.02,
+                                                    g: 0.02,
+                                                    b: 0.03,
+                                                    a: 1.0,
+                                                },
+                                            ),
 
-                                    store: wgpu::StoreOp::Store,
+                                        store:
+                                            wgpu::StoreOp::Store,
+                                    },
                                 },
-                            },
-                        )],
+                            ),
+                        ],
 
-                        depth_stencil_attachment: None,
+                        depth_stencil_attachment:
+                            None,
 
-                        timestamp_writes: None,
+                        timestamp_writes:
+                            None,
 
-                        occlusion_query_set: None,
+                        occlusion_query_set:
+                            None,
 
-                        multiview_mask: None,
+                        multiview_mask:
+                            None,
                     },
                 );
 
@@ -612,12 +847,13 @@ impl WgpuState {
 
             render_pass.set_vertex_buffer(
                 0,
-                self.quad_vertex_buffer.slice(..),
+                self.quad_vertex_buffer
+                    .slice(..),
             );
 
             render_pass.draw(
                 0..4,
-                0..self.splat_count,
+                0..self.visible_count,
             );
         }
 
@@ -627,7 +863,9 @@ impl WgpuState {
             ),
         );
 
-        self.queue.present(frame);
+        self.queue.present(
+            frame,
+        );
     }
 }
 
@@ -639,7 +877,8 @@ struct App {
 
 impl App {
     fn new() -> Self {
-        let mut camera = Camera::default();
+        let mut camera =
+            Camera::default();
 
         camera.position =
             Vec3::new(
@@ -656,7 +895,8 @@ impl App {
             )
                 .normalize();
 
-        camera.front = front;
+        camera.front =
+            front;
 
         camera.pitch =
             front.y
@@ -665,13 +905,16 @@ impl App {
 
         camera.yaw =
             front.z
-                .atan2(front.x)
+                .atan2(
+                    front.x,
+                )
                 .to_degrees();
 
         Self {
             state: None,
             camera,
-            held_keys: HashSet::new(),
+            held_keys:
+                HashSet::new(),
         }
     }
 }
@@ -684,7 +927,9 @@ impl WindowHandler for App {
         self.state =
             Some(
                 block_on(
-                    WgpuState::new(window),
+                    WgpuState::new(
+                        window,
+                    ),
                 ),
             );
     }
@@ -710,42 +955,54 @@ impl WindowHandler for App {
     ) {
         if self
             .held_keys
-            .contains(&KeyCode::KeyW)
+            .contains(
+                &KeyCode::KeyW,
+            )
         {
-            self.camera.process_keyboard(
-                CameraMovement::Forward,
-                dt,
-            );
+            self.camera
+                .process_keyboard(
+                    CameraMovement::Forward,
+                    dt,
+                );
         }
 
         if self
             .held_keys
-            .contains(&KeyCode::KeyS)
+            .contains(
+                &KeyCode::KeyS,
+            )
         {
-            self.camera.process_keyboard(
-                CameraMovement::Backward,
-                dt,
-            );
+            self.camera
+                .process_keyboard(
+                    CameraMovement::Backward,
+                    dt,
+                );
         }
 
         if self
             .held_keys
-            .contains(&KeyCode::KeyA)
+            .contains(
+                &KeyCode::KeyA,
+            )
         {
-            self.camera.process_keyboard(
-                CameraMovement::Left,
-                dt,
-            );
+            self.camera
+                .process_keyboard(
+                    CameraMovement::Left,
+                    dt,
+                );
         }
 
         if self
             .held_keys
-            .contains(&KeyCode::KeyD)
+            .contains(
+                &KeyCode::KeyD,
+            )
         {
-            self.camera.process_keyboard(
-                CameraMovement::Right,
-                dt,
-            );
+            self.camera
+                .process_keyboard(
+                    CameraMovement::Right,
+                    dt,
+                );
         }
 
         if let Some(state) =
@@ -772,9 +1029,11 @@ impl WindowHandler for App {
         pressed: bool,
     ) {
         if pressed {
-            self.held_keys.insert(key);
+            self.held_keys
+                .insert(key);
         } else {
-            self.held_keys.remove(&key);
+            self.held_keys
+                .remove(&key);
         }
     }
 
@@ -783,20 +1042,22 @@ impl WindowHandler for App {
         dx: f64,
         dy: f64,
     ) {
-        self.camera.process_mouse_movement(
-            dx as f32,
-            -dy as f32,
-            true,
-        );
+        self.camera
+            .process_mouse_movement(
+                dx as f32,
+                -dy as f32,
+                true,
+            );
     }
 
     fn mouse_wheel(
         &mut self,
         delta_y: f32,
     ) {
-        self.camera.process_mouse_scroll(
-            delta_y,
-        );
+        self.camera
+            .process_mouse_scroll(
+                delta_y,
+            );
     }
 }
 
