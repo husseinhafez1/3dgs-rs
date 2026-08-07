@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use bytemuck::{cast_slice, Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Mat4};
 use pollster::block_on;
 use wgpu::util::DeviceExt;
 use winit::keyboard::KeyCode;
@@ -30,10 +30,15 @@ struct Uniforms {
     model: [[f32; 4]; 4],
     view: [[f32; 4]; 4],
     proj: [[f32; 4]; 4],
+    camera_pos: [f32; 4],
 }
 
-/// All GPU resources, grouped so `App` doesn't have to carry a pile of
-/// `Option<T>` fields and re-check them on every frame.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SplatSh {
+    coeffs: [[f32; 4]; 16],
+}
+
 struct WgpuState {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -74,11 +79,18 @@ impl WgpuState {
             .await
             .expect("NO GPU ADAPTER FOUND");
 
+        let adapter_limits = adapter.limits();
+        let required_limits = wgpu::Limits {
+            max_buffer_size: adapter_limits.max_buffer_size,
+            max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
+            ..wgpu::Limits::default()
+        };
+
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
+                required_limits,
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
                 memory_hints: Default::default(),
                 trace: wgpu::Trace::Off,
@@ -127,6 +139,19 @@ impl WgpuState {
         let max_extent = (max[0] - min[0]).max(max[1] - min[1]).max(max[2] - min[2]);
         let scale = if max_extent > 0.0 { 1.8 / max_extent } else { 1.0 };
 
+        let sh_data: Vec<SplatSh> = scene
+            .splats
+            .iter()
+            .map(|splat| {
+                let mut coeffs = [[0.0f32; 4]; 16];
+                for i in 0..16 {
+                    let base = i * 3;
+                    coeffs[i] = [splat.sh[base], splat.sh[base + 1], splat.sh[base + 2], 0.0];
+                }
+                SplatSh { coeffs }
+            })
+            .collect();
+
         let vertices: Vec<Vertex> = scene
             .splats
             .into_iter()
@@ -146,6 +171,12 @@ impl WgpuState {
             usage: wgpu::BufferUsages::VERTEX,
         });
 
+        let sh_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("sh_buffer"),
+            contents: cast_slice(&sh_data),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("uniform_buffer"),
             size: std::mem::size_of::<Uniforms>() as u64,
@@ -155,25 +186,43 @@ impl WgpuState {
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("uniform_bind_group_layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
         });
 
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("uniform_bind_group"),
             layout: &bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: sh_buffer.as_entire_binding(),
+                },
+            ],
         });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -182,8 +231,6 @@ impl WgpuState {
             immediate_size: 0,
         });
 
-        // `make_spirv` handles the raw-bytes -> Cow<[u32]> conversion (and the
-        // alignment/magic-number checks) for us; requires wgpu's "spirv" feature.
         let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shader_module"),
             source: wgpu::util::make_spirv(SHADER_SPV),
@@ -257,6 +304,7 @@ impl WgpuState {
             model: model.to_cols_array_2d(),
             view: view.to_cols_array_2d(),
             proj: projection.to_cols_array_2d(),
+            camera_pos: [camera.position.x, camera.position.y, camera.position.z, 0.0],
         };
         self.queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
@@ -327,7 +375,6 @@ struct App {
     state: Option<WgpuState>,
     camera: Camera,
     held_keys: HashSet<KeyCode>,
-    time: f32,
 }
 
 impl App {
@@ -336,7 +383,6 @@ impl App {
             state: None,
             camera: Camera::default(),
             held_keys: HashSet::new(),
-            time: 0.0,
         }
     }
 }
