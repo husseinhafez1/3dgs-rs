@@ -136,25 +136,23 @@ fn build_covariance(splat: &GpuSplat) -> Mat3 {
         },
     );
 
-    let scale =
-        Mat3::from_diagonal(sigma);
+    let scale = Mat3::from_diagonal(sigma);
 
-    let rs =
-        rotation * scale;
+    let rs = rotation * scale;
 
-    let covariance =
-        rs * rs.transpose();
+    let covariance = rs * rs.transpose();
 
-    let flip =
-        Mat3::from_diagonal(
-            Vec3::new(
-                1.0,
-                -1.0,
-                1.0,
-            ),
-        );
+    // let flip =
+    //     Mat3::from_diagonal(
+    //         Vec3::new(
+    //             1.0,
+    //             -1.0,
+    //             1.0,
+    //         ),
+    //     );
 
-    flip * covariance * flip
+    // flip * covariance * flip
+    covariance
 }
 
 #[spirv(vertex)]

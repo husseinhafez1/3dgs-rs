@@ -7,6 +7,7 @@ It uses [wgpu](https://github.com/gfx-rs/wgpu) for rendering and [rust-gpu](http
 The current renderer handles around **200k Gaussian splats** in real time.
 
 ![Result](images/tomatoes.png)
+![porcupine](images/porupine.png)
 
 ## Build
 
