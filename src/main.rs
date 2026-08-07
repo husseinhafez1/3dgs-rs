@@ -1,12 +1,18 @@
-﻿use std::sync::Arc;
+﻿use std::collections::HashSet;
+use std::sync::Arc;
 
 use bytemuck::{cast_slice, Pod, Zeroable};
+use glam::{Mat4, Vec3};
 use pollster::block_on;
 use wgpu::util::DeviceExt;
+use winit::keyboard::KeyCode;
 use winit::window::Window;
 
+mod camera;
 mod ply;
 mod window;
+
+use camera::{Camera, CameraMovement};
 use window::{AppWindow, WindowConfig, WindowHandler};
 
 const SHADER_SPV: &[u8] = include_bytes!(env!("SHADER_SPV_PATH"));
@@ -18,45 +24,30 @@ struct Vertex {
     position: [f32; 3],
 }
 
-/// No lifetime parameter on purpose: `AppWindow` requires its handler to work
-/// for *any* window lifetime (`WindowHandler` no longer borrows), so `App`
-/// must be able to outlive any single event-loop callback. The wgpu surface
-/// achieves this by owning an `Arc<Window>` clone (giving `Surface<'static>`)
-/// instead of borrowing `&Window`.
-struct App {
-    surface: Option<wgpu::Surface<'static>>,
-    device: Option<wgpu::Device>,
-    queue: Option<wgpu::Queue>,
-    config: Option<wgpu::SurfaceConfiguration>,
-    render_pipeline: Option<wgpu::RenderPipeline>,
-    vertex_buffer: Option<wgpu::Buffer>,
-    vertex_count: u32,
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Uniforms {
+    model: [[f32; 4]; 4],
+    view: [[f32; 4]; 4],
+    proj: [[f32; 4]; 4],
 }
 
-impl App {
-    fn new() -> Self {
-        Self {
-            surface: None,
-            device: None,
-            queue: None,
-            config: None,
-            render_pipeline: None,
-            vertex_buffer: None,
-            vertex_count: 0,
-        }
-    }
+/// All GPU resources, grouped so `App` doesn't have to carry a pile of
+/// `Option<T>` fields and re-check them on every frame.
+struct WgpuState {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    render_pipeline: wgpu::RenderPipeline,
+    vertex_buffer: wgpu::Buffer,
+    vertex_count: u32,
+    uniform_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
 
-    async fn init_wgpu(
-        window: Arc<Window>,
-    ) -> (
-        wgpu::Surface<'static>,
-        wgpu::Device,
-        wgpu::Queue,
-        wgpu::SurfaceConfiguration,
-        wgpu::RenderPipeline,
-        wgpu::Buffer,
-        u32,
-    ) {
+impl WgpuState {
+    async fn new(window: Arc<Window>) -> Self {
         let size = window.inner_size();
 
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -155,6 +146,42 @@ impl App {
             usage: wgpu::BufferUsages::VERTEX,
         });
 
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("uniform_buffer"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("uniform_bind_group_layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("uniform_bind_group"),
+            layout: &bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            }],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pipeline_layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+
         // `make_spirv` handles the raw-bytes -> Cow<[u32]> conversion (and the
         // alignment/magic-number checks) for us; requires wgpu's "spirv" feature.
         let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -164,7 +191,7 @@ impl App {
 
         let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("render_pipeline"),
-            layout: None,
+            layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader_module,
                 entry_point: Some("vs_main"),
@@ -200,7 +227,7 @@ impl App {
             cache: None,
         });
 
-        (
+        Self {
             surface,
             device,
             queue,
@@ -208,90 +235,59 @@ impl App {
             render_pipeline,
             vertex_buffer,
             vertex_count,
-        )
-    }
-}
-
-impl WindowHandler for App {
-    fn init(&mut self, window: Arc<Window>) {
-        let (surface, device, queue, config, render_pipeline, vertex_buffer, vertex_count) =
-            block_on(Self::init_wgpu(window));
-
-        self.surface = Some(surface);
-        self.device = Some(device);
-        self.queue = Some(queue);
-        self.config = Some(config);
-        self.render_pipeline = Some(render_pipeline);
-        self.vertex_buffer = Some(vertex_buffer);
-        self.vertex_count = vertex_count;
+            uniform_buffer,
+            bind_group,
+        }
     }
 
-    fn resized(&mut self, width: u32, height: u32) {
+    fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
         }
-        if let (Some(surface), Some(device), Some(config)) =
-            (&self.surface, &self.device, &mut self.config)
-        {
-            config.width = width;
-            config.height = height;
-            surface.configure(device, config);
-        }
+        self.config.width = width;
+        self.config.height = height;
+        self.surface.configure(&self.device, &self.config);
     }
 
-    fn redraw(&mut self) {
-        let (
-            Some(surface),
-            Some(device),
-            Some(queue),
-            Some(render_pipeline),
-            Some(vertex_buffer),
-        ) = (
-            &self.surface,
-            &self.device,
-            &self.queue,
-            &self.render_pipeline,
-            &self.vertex_buffer,
-        )
-        else {
-            return;
+    fn update_uniforms(&self, camera: &Camera, model: Mat4) {
+        let aspect = self.config.width.max(1) as f32 / self.config.height.max(1) as f32;
+        let projection = Mat4::perspective_rh(camera.zoom.to_radians(), aspect, 0.1, 100.0);
+        let view = camera.view_matrix();
+        let uniforms = Uniforms {
+            model: model.to_cols_array_2d(),
+            view: view.to_cols_array_2d(),
+            proj: projection.to_cols_array_2d(),
         };
+        self.queue
+            .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+    }
 
-        let frame = match surface.get_current_texture() {
+    fn render(&self) {
+        let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-                // Still presentable this frame, but reconfigure before the next one.
-                if let Some(config) = &self.config {
-                    surface.configure(device, config);
-                }
+                self.surface.configure(&self.device, &self.config);
                 frame
             }
             wgpu::CurrentSurfaceTexture::Outdated => {
-                if let Some(config) = &self.config {
-                    surface.configure(device, config);
-                }
+                self.surface.configure(&self.device, &self.config);
                 return;
             }
             wgpu::CurrentSurfaceTexture::Timeout
             | wgpu::CurrentSurfaceTexture::Occluded
-            | wgpu::CurrentSurfaceTexture::Validation => {
-                // Skip this frame and try again next time.
-                return;
-            }
-            wgpu::CurrentSurfaceTexture::Lost => {
-                // The surface needs to be recreated entirely; nothing more we
-                // can do with the existing one here.
-                return;
-            }
+            | wgpu::CurrentSurfaceTexture::Validation => return,
+            wgpu::CurrentSurfaceTexture::Lost => return,
         };
 
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("render_encoder"),
-        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("render_encoder"),
+            });
 
         {
             let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -307,8 +303,6 @@ impl WindowHandler for App {
                             b: 0.03,
                             a: 1.0,
                         }),
-                        // Must be Store, not Discard, or the cleared/rendered
-                        // frame never actually makes it to the screen.
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -318,13 +312,86 @@ impl WindowHandler for App {
                 multiview_mask: None,
             });
 
-            render_pass.set_pipeline(render_pipeline);
-            render_pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+            render_pass.set_pipeline(&self.render_pipeline);
+            render_pass.set_bind_group(0, &self.bind_group, &[]);
+            render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
             render_pass.draw(0..self.vertex_count, 0..1);
         }
 
-        queue.submit(std::iter::once(encoder.finish()));
-        queue.present(frame);
+        self.queue.submit(std::iter::once(encoder.finish()));
+        self.queue.present(frame);
+    }
+}
+
+struct App {
+    state: Option<WgpuState>,
+    camera: Camera,
+    held_keys: HashSet<KeyCode>,
+    time: f32,
+}
+
+impl App {
+    fn new() -> Self {
+        Self {
+            state: None,
+            camera: Camera::default(),
+            held_keys: HashSet::new(),
+            time: 0.0,
+        }
+    }
+}
+
+impl WindowHandler for App {
+    fn init(&mut self, window: Arc<Window>) {
+        self.state = Some(block_on(WgpuState::new(window)));
+    }
+
+    fn resized(&mut self, width: u32, height: u32) {
+        if let Some(state) = &mut self.state {
+            state.resize(width, height);
+        }
+    }
+
+    fn update(&mut self, dt: f32) {
+        if self.held_keys.contains(&KeyCode::KeyW) {
+            self.camera.process_keyboard(CameraMovement::Forward, dt);
+        }
+        if self.held_keys.contains(&KeyCode::KeyS) {
+            self.camera.process_keyboard(CameraMovement::Backward, dt);
+        }
+        if self.held_keys.contains(&KeyCode::KeyA) {
+            self.camera.process_keyboard(CameraMovement::Left, dt);
+        }
+        if self.held_keys.contains(&KeyCode::KeyD) {
+            self.camera.process_keyboard(CameraMovement::Right, dt);
+        }
+
+        if let Some(state) = &self.state {
+            state.update_uniforms(&self.camera, Mat4::IDENTITY);
+        }
+    }
+
+    fn redraw(&mut self) {
+        if let Some(state) = &self.state {
+            state.render();
+        }
+    }
+
+    fn keyboard_input(&mut self, key: KeyCode, pressed: bool) {
+        if pressed {
+            self.held_keys.insert(key);
+        } else {
+            self.held_keys.remove(&key);
+        }
+    }
+
+    fn mouse_motion(&mut self, dx: f64, dy: f64) {
+        self.camera
+            .process_mouse_movement(dx as f32, -dy as f32, true);
+    }
+
+    fn mouse_wheel(&mut self, delta_y: f32) {
+        self.camera.process_mouse_scroll(delta_y);
     }
 }
 
