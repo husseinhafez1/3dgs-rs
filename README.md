@@ -1,4 +1,4 @@
-# splatt-rs
+# 3dgs-rs
 
 A minimal 3D Gaussian Splatting renderer written in Rust.
 
