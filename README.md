@@ -1,6 +1,6 @@
 # 3dgs-rs
 
-A 3D Gaussian splatting renderer written in Rust with [wgpu](https://wgpu.rs/).
+A 3D Gaussian splatting renderer written in Rust with [wgpu](https://wgpu.rs/). Handles ~500k splats.
 
 ## Scene credits
 
