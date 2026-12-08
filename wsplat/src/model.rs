@@ -144,7 +144,7 @@ const SH_COUNT: i32 = 16;
 #[allow(dead_code)]
 const SH_CHANNEL_COUNT: usize = 3;
 #[allow(dead_code)]
-const SH_FLOAT_COUNT: usize = SH_COUNT as usize * SH_CHANNEL_COUNT;
+pub const SH_FLOAT_COUNT: usize = SH_COUNT as usize * SH_CHANNEL_COUNT;
 
 // The DC term (f_dc_*) accounts for one coefficient per channel, so the
 // remaining spherical harmonic coefficients live in f_rest_*.
@@ -194,87 +194,49 @@ pub struct Scene {
     pub splats: Vec<GaussianSplat>,
 }
 
-/// GPU-side splat vertex: world position plus the full spherical harmonic set.
+/// GPU-side per-splat instance data (centroid, opacity, log-scale, rotation).
 ///
-/// The 48 SH floats are stored coefficient-major (`coeff * 3 + channel`) and are
-/// exposed to the shader as twelve `vec4`s (locations 1..=12).
+/// This mirrors the compact 44-byte C-style struct:
+/// - location 1: `vec3 centroid` (offset 0)
+/// - location 2: `float opacity` (offset 12)
+/// - location 3: `vec3 scale` (offset 16)
+/// - location 4: `vec4 rotation` (offset 28, stored as w, x, y, z)
+///
+/// The 48 spherical-harmonic floats are kept in a separate read-only storage
+/// buffer and indexed by `instance_index`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct SplatVertex {
-    pub position: [f32; 3],
-    pub _pad: f32,
-    pub spherical_harmonics: [f32; SH_FLOAT_COUNT],
+pub struct GpuGaussian {
+    pub centroid: [f32; 3],
+    pub opacity: f32,
+    pub scale: [f32; 3],
+    pub rotation: [f32; 4],
 }
 
-impl SplatVertex {
+impl GpuGaussian {
     pub fn desc() -> wgpu::VertexBufferLayout<'static> {
         wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<SplatVertex>() as wgpu::BufferAddress,
-            step_mode: wgpu::VertexStepMode::Vertex,
+            array_stride: std::mem::size_of::<GpuGaussian>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Instance,
             attributes: &[
                 wgpu::VertexAttribute {
                     offset: 0,
-                    shader_location: 0,
+                    shader_location: 1,
                     format: wgpu::VertexFormat::Float32x3,
                 },
                 wgpu::VertexAttribute {
-                    offset: 16,
-                    shader_location: 1,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 32,
+                    offset: 12,
                     shader_location: 2,
-                    format: wgpu::VertexFormat::Float32x4,
+                    format: wgpu::VertexFormat::Float32,
                 },
                 wgpu::VertexAttribute {
-                    offset: 48,
+                    offset: 16,
                     shader_location: 3,
-                    format: wgpu::VertexFormat::Float32x4,
+                    format: wgpu::VertexFormat::Float32x3,
                 },
                 wgpu::VertexAttribute {
-                    offset: 64,
+                    offset: 28,
                     shader_location: 4,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 80,
-                    shader_location: 5,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 96,
-                    shader_location: 6,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 112,
-                    shader_location: 7,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 128,
-                    shader_location: 8,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 144,
-                    shader_location: 9,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 160,
-                    shader_location: 10,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 176,
-                    shader_location: 11,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 192,
-                    shader_location: 12,
                     format: wgpu::VertexFormat::Float32x4,
                 },
             ],

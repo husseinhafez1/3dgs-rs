@@ -31,6 +31,33 @@ pub const OPENGL_TO_WGPU_MATRIX: cgmath::Matrix4<f32> = cgmath::Matrix4::from_co
 
 // const NUM_INSTANCES_PER_ROW: u32 = 10;
 
+/// Corners of the screen-aligned quad used to rasterize each splat.
+const SPLAT_QUAD_CORNERS: &[[f32; 2]] = &[
+    [-1.0, -1.0],
+    [1.0, -1.0],
+    [-1.0, 1.0],
+    [1.0, 1.0],
+];
+
+/// One entry in the per-frame back-to-front splat ordering.
+#[derive(Copy, Clone, Debug)]
+struct SplatSortEntry {
+    camera_z: f32,
+    splat_index: u32,
+}
+
+fn splat_quad_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<[f32; 2]>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[wgpu::VertexAttribute {
+            offset: 0,
+            shader_location: 0,
+            format: wgpu::VertexFormat::Float32x2,
+        }],
+    }
+}
+
 #[derive(Debug)]
 struct Camera {
     eye: cgmath::Point3<f32>,
@@ -43,10 +70,12 @@ struct Camera {
 }
 
 impl Camera {
-    fn build_view_projection_matrix(&self) -> cgmath::Matrix4<f32> {
-        let view = cgmath::Matrix4::look_at_rh(self.eye, self.target, self.up);
-        let proj = cgmath::perspective(cgmath::Deg(self.fovy), self.aspect, self.znear, self.zfar);
-        proj * view
+    fn build_view_matrix(&self) -> cgmath::Matrix4<f32> {
+        cgmath::Matrix4::look_at_rh(self.eye, self.target, self.up)
+    }
+
+    fn build_projection_matrix(&self) -> cgmath::Matrix4<f32> {
+        cgmath::perspective(cgmath::Deg(self.fovy), self.aspect, self.znear, self.zfar)
     }
 }
 
@@ -54,21 +83,33 @@ impl Camera {
 #[derive(Debug, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct CameraUniform {
     view_proj: [[f32; 4]; 4],
+    view: [[f32; 4]; 4],
+    projection: [[f32; 4]; 4],
     // xyz = camera world position, w = padding.
     view_pos: [f32; 4],
+    // xy = viewport size in pixels, zw = padding.
+    viewport_size: [f32; 4],
 }
 
 impl CameraUniform {
     fn new() -> Self {
         Self {
             view_proj: cgmath::Matrix4::identity().into(),
+            view: cgmath::Matrix4::identity().into(),
+            projection: cgmath::Matrix4::identity().into(),
             view_pos: [0.0; 4],
+            viewport_size: [0.0; 4],
         }
     }
 
-    fn update_view_proj(&mut self, camera: &Camera) {
-        self.view_proj = (OPENGL_TO_WGPU_MATRIX * camera.build_view_projection_matrix()).into();
+    fn update_view_proj(&mut self, camera: &Camera, width: u32, height: u32) {
+        let view = camera.build_view_matrix();
+        let projection = camera.build_projection_matrix();
+        self.view_proj = (OPENGL_TO_WGPU_MATRIX * projection * view).into();
+        self.view = view.into();
+        self.projection = projection.into();
         self.view_pos = [camera.eye.x, camera.eye.y, camera.eye.z, 0.0];
+        self.viewport_size = [width as f32, height as f32, 0.0, 0.0];
     }
 }
 
@@ -229,8 +270,14 @@ pub struct State {
     // render_pipeline: wgpu::RenderPipeline,
     splat_pipeline: wgpu::RenderPipeline,
     splat_buffer: wgpu::Buffer,
+    quad_buffer: wgpu::Buffer,
+    splat_sh_buffer: wgpu::Buffer,
+    splat_sh_bind_group: wgpu::BindGroup,
     num_splats: u32,
-    #[allow(dead_code)]
+    // Reused per-frame scratch buffers for back-to-front sorting/upload.
+    sort_entries: Vec<SplatSortEntry>,
+    sorted_gaussians: Vec<model::GpuGaussian>,
+    sorted_spherical_harmonics: Vec<f32>,
     scene: model::Scene,
     // obj_model: model::Model,
     camera: Camera,
@@ -344,7 +391,7 @@ impl State {
             .formats
             .iter()
             .copied()
-            .find(|f| f.has_srgb_suffix())
+            .find(|f| !f.has_srgb_suffix())
             .unwrap_or(surface_caps.formats[0]);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -386,7 +433,7 @@ impl State {
         let camera = Camera {
             eye: (0.0, 5.0, -10.0).into(),
             target: (0.0, 0.0, 0.0).into(),
-            up: cgmath::Vector3::unit_y(),
+            up: -cgmath::Vector3::unit_y(),
             aspect: config.width as f32 / config.height as f32,
             fovy: 45.0,
             znear: 0.1,
@@ -395,7 +442,7 @@ impl State {
         let camera_controller = CameraController::new(0.2);
 
         let mut camera_uniform = CameraUniform::new();
-        camera_uniform.update_view_proj(&camera);
+        camera_uniform.update_view_proj(&camera, config.width, config.height);
 
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Camera Buffer"),
@@ -450,6 +497,24 @@ impl State {
                 label: Some("camera_bind_group_layout"),
             });
 
+        // Spherical-harmonic coefficients are too large to fit alongside the
+        // per-splat core attributes, so they live in a read-only storage
+        // buffer indexed by instance index.
+        let splat_sh_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("splat_sh_bind_group_layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+
         let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             layout: &camera_bind_group_layout,
             entries: &[wgpu::BindGroupEntry {
@@ -468,22 +533,47 @@ impl State {
         log::warn!("Load splat scene");
         let scene = model::load_ply(concat!(env!("CARGO_MANIFEST_DIR"), "/src/scene.ply"))?;
 
-        let mut splat_vertices: Vec<model::SplatVertex> =
+        let mut splat_instances: Vec<model::GpuGaussian> =
             Vec::with_capacity(scene.splats.len());
+        let mut splat_sh_data: Vec<f32> =
+            Vec::with_capacity(scene.splats.len() * model::SH_FLOAT_COUNT);
         for splat in &scene.splats {
-            splat_vertices.push(model::SplatVertex {
-                position: [splat.centroid.x, splat.centroid.y, splat.centroid.z],
-                _pad: 0.0,
-                spherical_harmonics: splat.spherical_harmonics,
+            splat_instances.push(model::GpuGaussian {
+                centroid: [splat.centroid.x, splat.centroid.y, splat.centroid.z],
+                opacity: splat.opacity,
+                scale: splat.scale,
+                rotation: splat.rotation,
             });
+            splat_sh_data.extend_from_slice(&splat.spherical_harmonics);
         }
 
         let splat_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Splat Buffer"),
-            contents: bytemuck::cast_slice(&splat_vertices),
+            label: Some("Splat Instance Buffer"),
+            contents: bytemuck::cast_slice(&splat_instances),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        });
+        let num_splats = splat_instances.len() as u32;
+
+        let splat_sh_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Splat SH Storage Buffer"),
+            contents: bytemuck::cast_slice(&splat_sh_data),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let splat_sh_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("splat_sh_bind_group"),
+            layout: &splat_sh_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: splat_sh_buffer.as_entire_binding(),
+            }],
+        });
+
+        let quad_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Splat Quad Buffer"),
+            contents: bytemuck::cast_slice(SPLAT_QUAD_CORNERS),
             usage: wgpu::BufferUsages::VERTEX,
         });
-        let num_splats = splat_vertices.len() as u32;
 
         // let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         //     label: Some("shader.wgsl"),
@@ -567,7 +657,10 @@ impl State {
         let splat_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Splat Pipeline Layout"),
-                bind_group_layouts: &[Some(&camera_bind_group_layout)],
+                bind_group_layouts: &[
+                    Some(&camera_bind_group_layout),
+                    Some(&splat_sh_bind_group_layout),
+                ],
                 immediate_size: 0,
             });
 
@@ -577,7 +670,10 @@ impl State {
             vertex: wgpu::VertexState {
                 module: &splats_shader,
                 entry_point: Some("vs_main"),
-                buffers: &[Some(model::SplatVertex::desc())],
+                buffers: &[
+                    Some(splat_quad_layout()),
+                    Some(model::GpuGaussian::desc()),
+                ],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -585,13 +681,13 @@ impl State {
                 entry_point: Some("fs_main"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: config.format,
-                    blend: Some(wgpu::BlendState::REPLACE),
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::PointList,
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
                 strip_index_format: None,
                 front_face: wgpu::FrontFace::Ccw,
                 cull_mode: None,
@@ -601,8 +697,10 @@ impl State {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: texture::Texture::DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
+                // Splats are sorted back-to-front every frame, so depth testing
+                // is effectively disabled to match `glDisable(GL_DEPTH_TEST)`.
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
@@ -614,7 +712,7 @@ impl State {
             multiview_mask: None,
             cache: None,
         });
-        Ok(Self {
+        let mut state = Self {
             surface,
             device,
             queue,
@@ -623,7 +721,15 @@ impl State {
             // render_pipeline,
             splat_pipeline,
             splat_buffer,
+            quad_buffer,
+            splat_sh_buffer,
+            splat_sh_bind_group,
             num_splats,
+            sort_entries: Vec::with_capacity(num_splats as usize),
+            sorted_gaussians: Vec::with_capacity(num_splats as usize),
+            sorted_spherical_harmonics: Vec::with_capacity(
+                num_splats as usize * model::SH_FLOAT_COUNT,
+            ),
             scene,
             // obj_model,
             camera,
@@ -635,7 +741,156 @@ impl State {
             // instance_buffer,
             depth_texture,
             window,
-        })
+        };
+
+        // Optional one-shot offscreen capture for debugging the render:
+        //   WSPLAT_CAPTURE=/tmp/frame.png cargo run
+        if let Ok(path) = std::env::var("WSPLAT_CAPTURE") {
+            state.update();
+            state.capture_frame(&path)?;
+        }
+
+        Ok(state)
+    }
+
+    /// Render one frame into an offscreen texture and save it as a PNG.
+    ///
+    /// This bypasses the window/surface so the result can be inspected on
+    /// headless or compositor-restricted setups.
+    fn capture_frame(&self, path: &str) -> anyhow::Result<()> {
+        let width = self.config.width;
+        let height = self.config.height;
+
+        let capture_texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Capture Texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let capture_view = capture_texture.create_view(&Default::default());
+
+        let padded_bytes_per_row = (width * 4).div_ceil(256) * 256;
+        let output_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Capture Readback Buffer"),
+            size: (padded_bytes_per_row * height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Capture Encoder"),
+            });
+
+        {
+            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Capture Render Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &capture_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.1,
+                            g: 0.2,
+                            b: 0.3,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_texture.view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+
+            render_pass.set_pipeline(&self.splat_pipeline);
+            render_pass.set_bind_group(0, &self.camera_bind_group, &[]);
+            render_pass.set_bind_group(1, &self.splat_sh_bind_group, &[]);
+            render_pass.set_vertex_buffer(0, self.quad_buffer.slice(..));
+            render_pass.set_vertex_buffer(1, self.splat_buffer.slice(..));
+            render_pass.draw(0..4, 0..self.num_splats);
+        }
+
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &capture_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &output_buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = output_buffer.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = tx.send(result);
+        });
+        self.device.poll(wgpu::PollType::wait_indefinitely())?;
+        rx.recv()??;
+
+        let mapped = slice.get_mapped_range()?;
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for row in 0..height {
+            let start = (row * padded_bytes_per_row) as usize;
+            let end = start + (width * 4) as usize;
+            rgba.extend_from_slice(&mapped[start..end]);
+        }
+        drop(mapped);
+        output_buffer.unmap();
+
+        if matches!(
+            self.config.format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        ) {
+            for pixel in rgba.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+        }
+
+        image::save_buffer(
+            path,
+            &rgba,
+            width,
+            height,
+            image::ColorType::Rgba8,
+        )?;
+
+        Ok(())
     }
 
     pub fn window(&self) -> &Window {
@@ -663,13 +918,68 @@ impl State {
 
     fn update(&mut self) {
         self.camera_controller.update_camera(&mut self.camera);
-        log::info!("{:?}", self.camera);
-        self.camera_uniform.update_view_proj(&self.camera);
-        log::info!("{:?}", self.camera_uniform);
+        self.camera_uniform
+            .update_view_proj(&self.camera, self.config.width, self.config.height);
         self.queue.write_buffer(
             &self.camera_buffer,
             0,
             bytemuck::cast_slice(&[self.camera_uniform]),
+        );
+        self.sort_and_upload_splats();
+    }
+
+    /// Sort splats back-to-front by camera-space depth and upload the reordered
+    /// instance and SH buffers.
+    fn sort_and_upload_splats(&mut self) {
+        let view = self.camera.build_view_matrix();
+        let splats = &self.scene.splats;
+
+        self.sort_entries.clear();
+        for (index, splat) in splats.iter().enumerate() {
+            let camera_centroid = view
+                * cgmath::Vector4::new(
+                    splat.centroid.x,
+                    splat.centroid.y,
+                    splat.centroid.z,
+                    1.0,
+                );
+
+            self.sort_entries.push(SplatSortEntry {
+                camera_z: camera_centroid.z,
+                splat_index: index as u32,
+            });
+        }
+
+        // Camera-space z is negative in front, so ascending order places the
+        // farthest splats first.
+        self.sort_entries
+            .sort_unstable_by(|a, b| a.camera_z.total_cmp(&b.camera_z));
+
+        self.sorted_gaussians.clear();
+        self.sorted_spherical_harmonics.clear();
+
+        for entry in &self.sort_entries {
+            let splat = &splats[entry.splat_index as usize];
+
+            self.sorted_gaussians.push(model::GpuGaussian {
+                centroid: [splat.centroid.x, splat.centroid.y, splat.centroid.z],
+                opacity: splat.opacity,
+                scale: splat.scale,
+                rotation: splat.rotation,
+            });
+            self.sorted_spherical_harmonics
+                .extend_from_slice(&splat.spherical_harmonics);
+        }
+
+        self.queue.write_buffer(
+            &self.splat_buffer,
+            0,
+            bytemuck::cast_slice(&self.sorted_gaussians),
+        );
+        self.queue.write_buffer(
+            &self.splat_sh_buffer,
+            0,
+            bytemuck::cast_slice(&self.sorted_spherical_harmonics),
         );
     }
 
@@ -750,11 +1060,15 @@ impl State {
             //     &self.camera_bind_group,
             // );
 
-            // Draw the Gaussian splats, colored from their spherical harmonics.
+            // Draw the Gaussian splats as instanced, screen-aligned quads.
+            // Slot 0 is the shared quad corner buffer; slot 1 is one instance
+            // per splat.
             render_pass.set_pipeline(&self.splat_pipeline);
             render_pass.set_bind_group(0, &self.camera_bind_group, &[]);
-            render_pass.set_vertex_buffer(0, self.splat_buffer.slice(..));
-            render_pass.draw(0..self.num_splats, 0..1);
+            render_pass.set_bind_group(1, &self.splat_sh_bind_group, &[]);
+            render_pass.set_vertex_buffer(0, self.quad_buffer.slice(..));
+            render_pass.set_vertex_buffer(1, self.splat_buffer.slice(..));
+            render_pass.draw(0..4, 0..self.num_splats);
         }
 
         self.queue.submit(iter::once(encoder.finish()));
