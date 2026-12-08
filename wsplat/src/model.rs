@@ -326,6 +326,7 @@ pub fn load_ply(path: &str) -> anyhow::Result<Scene> {
         .map_err(|e| anyhow::anyhow!("Could not open PLY file: {path}: {e}"))?;
     let mut reader = BufReader::new(file);
 
+    let header_start = std::time::Instant::now();
     let mut line = String::new();
     reader.read_line(&mut line)?;
     if line.trim_end_matches(['\r', '\n']) != "ply" {
@@ -389,6 +390,8 @@ pub fn load_ply(path: &str) -> anyhow::Result<Scene> {
         }
     }
 
+    log::debug!("PLY header parse: {:?}", header_start.elapsed());
+
     if !saw_format {
         anyhow::bail!("PLY file is missing a format line");
     }
@@ -435,6 +438,7 @@ pub fn load_ply(path: &str) -> anyhow::Result<Scene> {
 
     let rest_count_per_channel = sh_rest.len() / SH_CHANNEL_COUNT;
 
+    let rows_start = std::time::Instant::now();
     let mut splats = Vec::with_capacity(vertex_count);
     let mut row = vec![0u8; row_stride];
     for _ in 0..vertex_count {
@@ -478,6 +482,12 @@ pub fn load_ply(path: &str) -> anyhow::Result<Scene> {
 
         splats.push(splat);
     }
+
+    log::debug!(
+        "PLY row parse: {:?} ({} splats)",
+        rows_start.elapsed(),
+        splats.len()
+    );
 
     Ok(Scene { splats })
 }
