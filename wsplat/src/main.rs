@@ -16,10 +16,10 @@ use wasm_bindgen::prelude::*;
 use winit::platform::web::EventLoopExtWebSys;
 
 mod model;
-mod resources;
+// mod resources;
 mod texture;
 
-use model::{DrawModel, Vertex};
+// use model::{DrawModel, Vertex};
 
 #[rustfmt::skip]
 pub const OPENGL_TO_WGPU_MATRIX: cgmath::Matrix4<f32> = cgmath::Matrix4::from_cols(
@@ -29,7 +29,7 @@ pub const OPENGL_TO_WGPU_MATRIX: cgmath::Matrix4<f32> = cgmath::Matrix4::from_co
     cgmath::Vector4::new(0.0, 0.0, 0.5, 1.0),
 );
 
-const NUM_INSTANCES_PER_ROW: u32 = 10;
+// const NUM_INSTANCES_PER_ROW: u32 = 10;
 
 #[derive(Debug)]
 struct Camera {
@@ -153,6 +153,7 @@ impl CameraController {
     }
 }
 
+/*
 struct Instance {
     position: cgmath::Vector3<f32>,
     rotation: cgmath::Quaternion<f32>,
@@ -213,6 +214,19 @@ impl InstanceRaw {
         }
     }
 }
+*/
+
+fn centroid_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<[f32; 3]>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[wgpu::VertexAttribute {
+            offset: 0,
+            shader_location: 0,
+            format: wgpu::VertexFormat::Float32x3,
+        }],
+    }
+}
 
 pub struct State {
     surface: wgpu::Surface<'static>,
@@ -220,16 +234,21 @@ pub struct State {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     is_surface_configured: bool,
-    render_pipeline: wgpu::RenderPipeline,
-    obj_model: model::Model,
+    // render_pipeline: wgpu::RenderPipeline,
+    splat_pipeline: wgpu::RenderPipeline,
+    centroid_buffer: wgpu::Buffer,
+    num_centroids: u32,
+    #[allow(dead_code)]
+    scene: model::Scene,
+    // obj_model: model::Model,
     camera: Camera,
     camera_controller: CameraController,
     camera_uniform: CameraUniform,
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
-    instances: Vec<Instance>,
-    #[allow(dead_code)]
-    instance_buffer: wgpu::Buffer,
+    // instances: Vec<Instance>,
+    // #[allow(dead_code)]
+    // instance_buffer: wgpu::Buffer,
     depth_texture: texture::Texture,
     window: Arc<Window>,
 }
@@ -306,6 +325,7 @@ impl State {
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
 
+        /*
         let texture_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 entries: &[
@@ -328,6 +348,7 @@ impl State {
                 ],
                 label: Some("texture_bind_group_layout"),
             });
+        */
 
         let camera = Camera {
             eye: (0.0, 5.0, -10.0).into(),
@@ -349,6 +370,7 @@ impl State {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
+        /*
         const SPACE_BETWEEN: f32 = 3.0;
         let instances = (0..NUM_INSTANCES_PER_ROW)
             .flat_map(|z| {
@@ -378,6 +400,7 @@ impl State {
             contents: bytemuck::cast_slice(&instance_data),
             usage: wgpu::BufferUsages::VERTEX,
         });
+        */
 
         let camera_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -403,20 +426,41 @@ impl State {
             label: Some("camera_bind_group"),
         });
 
-        log::warn!("Load model");
-        let obj_model =
-            resources::load_model("cube.obj", &device, &queue, &texture_bind_group_layout)
-                .await
-                .unwrap();
+        // log::warn!("Load model");
+        // let obj_model =
+        //     resources::load_model("cube.obj", &device, &queue, &texture_bind_group_layout)
+        //         .await
+        //         .unwrap();
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("shader.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        log::warn!("Load splat scene");
+        let scene = model::load_ply(concat!(env!("CARGO_MANIFEST_DIR"), "/src/scene.ply"))?;
+
+        let mut centroids: Vec<[f32; 3]> = Vec::with_capacity(scene.splats.len());
+        for splat in &scene.splats {
+            centroids.push([splat.centroid.x, splat.centroid.y, splat.centroid.z]);
+        }
+
+        let centroid_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Centroid Buffer"),
+            contents: bytemuck::cast_slice(&centroids),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let num_centroids = centroids.len() as u32;
+
+        // let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        //     label: Some("shader.wgsl"),
+        //     source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        // });
+
+        let splats_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("splats.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("splats.wgsl").into()),
         });
 
         let depth_texture =
             texture::Texture::create_depth_texture(&device, &config, "depth_texture");
 
+        /*
         let render_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Render Pipeline Layout"),
@@ -480,6 +524,58 @@ impl State {
             // Useful for optimizing shader compilation on Android
             cache: None,
         });
+        */
+
+        let splat_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Splat Pipeline Layout"),
+                bind_group_layouts: &[Some(&camera_bind_group_layout)],
+                immediate_size: 0,
+            });
+
+        let splat_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Splat Pipeline"),
+            layout: Some(&splat_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &splats_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(centroid_vertex_layout())],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &splats_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::PointList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: texture::Texture::DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview_mask: None,
+            cache: None,
+        });
 
         Ok(Self {
             surface,
@@ -487,15 +583,19 @@ impl State {
             queue,
             config,
             is_surface_configured: false,
-            render_pipeline,
-            obj_model,
+            // render_pipeline,
+            splat_pipeline,
+            centroid_buffer,
+            num_centroids,
+            scene,
+            // obj_model,
             camera,
             camera_controller,
             camera_buffer,
             camera_bind_group,
             camera_uniform,
-            instances,
-            instance_buffer,
+            // instances,
+            // instance_buffer,
             depth_texture,
             window,
         })
@@ -605,13 +705,19 @@ impl State {
                 multiview_mask: None,
             });
 
-            render_pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-            render_pass.set_pipeline(&self.render_pipeline);
-            render_pass.draw_model_instanced(
-                &self.obj_model,
-                0..self.instances.len() as u32,
-                &self.camera_bind_group,
-            );
+            // render_pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+            // render_pass.set_pipeline(&self.render_pipeline);
+            // render_pass.draw_model_instanced(
+            //     &self.obj_model,
+            //     0..self.instances.len() as u32,
+            //     &self.camera_bind_group,
+            // );
+
+            // Draw the Gaussian splat centroids as white points.
+            render_pass.set_pipeline(&self.splat_pipeline);
+            render_pass.set_bind_group(0, &self.camera_bind_group, &[]);
+            render_pass.set_vertex_buffer(0, self.centroid_buffer.slice(..));
+            render_pass.draw(0..self.num_centroids, 0..1);
         }
 
         self.queue.submit(iter::once(encoder.finish()));

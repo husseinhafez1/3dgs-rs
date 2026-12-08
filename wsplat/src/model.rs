@@ -6,6 +6,7 @@ use cgmath::Vector3;
 
 use crate::texture;
 
+#[allow(dead_code)]
 pub trait Vertex {
     fn desc() -> wgpu::VertexBufferLayout<'static>;
 }
