@@ -12,6 +12,9 @@ wgpu = "31.0"
 pollster = "0.3"
 bytemuck = { version = "1.24", features = [ "derive" ] }
 cgmath = "0.18"
+fs_extra = "1.2"
+glob = "0.3"
+tobj = { version = "3.2", default-features = false, features = ["async"]}
 
 [dependencies.image]
 version = "0.24"
@@ -28,4 +31,11 @@ web-sys = { version = "0.3", features = [
     "Document",
     "Window",
     "Element",
+    "Location",
 ]}
+reqwest = { version = "0.11" }
+
+[build-dependencies]
+anyhow = "1.0"
+fs_extra = "1.2"
+glob = "0.3"
