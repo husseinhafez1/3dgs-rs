@@ -54,17 +54,21 @@ impl Camera {
 #[derive(Debug, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct CameraUniform {
     view_proj: [[f32; 4]; 4],
+    // xyz = camera world position, w = padding.
+    view_pos: [f32; 4],
 }
 
 impl CameraUniform {
     fn new() -> Self {
         Self {
             view_proj: cgmath::Matrix4::identity().into(),
+            view_pos: [0.0; 4],
         }
     }
 
     fn update_view_proj(&mut self, camera: &Camera) {
         self.view_proj = (OPENGL_TO_WGPU_MATRIX * camera.build_view_projection_matrix()).into();
+        self.view_pos = [camera.eye.x, camera.eye.y, camera.eye.z, 0.0];
     }
 }
 
@@ -216,18 +220,6 @@ impl InstanceRaw {
 }
 */
 
-fn centroid_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
-    wgpu::VertexBufferLayout {
-        array_stride: std::mem::size_of::<[f32; 3]>() as wgpu::BufferAddress,
-        step_mode: wgpu::VertexStepMode::Vertex,
-        attributes: &[wgpu::VertexAttribute {
-            offset: 0,
-            shader_location: 0,
-            format: wgpu::VertexFormat::Float32x3,
-        }],
-    }
-}
-
 pub struct State {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -236,8 +228,8 @@ pub struct State {
     is_surface_configured: bool,
     // render_pipeline: wgpu::RenderPipeline,
     splat_pipeline: wgpu::RenderPipeline,
-    centroid_buffer: wgpu::Buffer,
-    num_centroids: u32,
+    splat_buffer: wgpu::Buffer,
+    num_splats: u32,
     #[allow(dead_code)]
     scene: model::Scene,
     // obj_model: model::Model,
@@ -273,15 +265,56 @@ impl State {
 
         let surface = instance.create_surface(window.clone()).unwrap();
 
+        // Prefer a discrete GPU that can present to this surface. If there is
+        // none, fall back to any other surface-compatible adapter (integrated,
+        // virtual, or CPU).
+        #[cfg(not(target_arch = "wasm32"))]
+        let adapter = {
+            let mut adapters = instance.enumerate_adapters(wgpu::Backends::PRIMARY).await;
+
+            for adapter in &adapters {
+                let info = adapter.get_info();
+                log::info!(
+                    "Adapter available: {} ({:?}, {:?}) surface={}",
+                    info.name,
+                    info.device_type,
+                    info.backend,
+                    adapter.is_surface_supported(&surface)
+                );
+            }
+
+            adapters
+                .drain(..)
+                .filter(|adapter| adapter.is_surface_supported(&surface))
+                .max_by_key(|adapter| match adapter.get_info().device_type {
+                    wgpu::DeviceType::DiscreteGpu => 2u8,
+                    wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::VirtualGpu => 1u8,
+                    _ => 0u8,
+                })
+                .ok_or_else(|| anyhow::anyhow!("no GPU adapter can present to the surface"))?
+        };
+
+        #[cfg(target_arch = "wasm32")]
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::default(),
+                power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: Some(&surface),
                 force_fallback_adapter: false,
                 apply_limit_buckets: true,
             })
-            .await
-            .unwrap();
+            .await?;
+
+        let adapter_info = adapter.get_info();
+        log::warn!(
+            "Using adapter: {} ({:?}, {:?}) pci={} driver={} {}",
+            adapter_info.name,
+            adapter_info.device_type,
+            adapter_info.backend,
+            adapter_info.device_pci_bus_id,
+            adapter_info.driver,
+            adapter_info.driver_info
+        );
+
         log::warn!("device and queue");
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
@@ -435,17 +468,22 @@ impl State {
         log::warn!("Load splat scene");
         let scene = model::load_ply(concat!(env!("CARGO_MANIFEST_DIR"), "/src/scene.ply"))?;
 
-        let mut centroids: Vec<[f32; 3]> = Vec::with_capacity(scene.splats.len());
+        let mut splat_vertices: Vec<model::SplatVertex> =
+            Vec::with_capacity(scene.splats.len());
         for splat in &scene.splats {
-            centroids.push([splat.centroid.x, splat.centroid.y, splat.centroid.z]);
+            splat_vertices.push(model::SplatVertex {
+                position: [splat.centroid.x, splat.centroid.y, splat.centroid.z],
+                _pad: 0.0,
+                spherical_harmonics: splat.spherical_harmonics,
+            });
         }
 
-        let centroid_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Centroid Buffer"),
-            contents: bytemuck::cast_slice(&centroids),
+        let splat_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Splat Buffer"),
+            contents: bytemuck::cast_slice(&splat_vertices),
             usage: wgpu::BufferUsages::VERTEX,
         });
-        let num_centroids = centroids.len() as u32;
+        let num_splats = splat_vertices.len() as u32;
 
         // let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         //     label: Some("shader.wgsl"),
@@ -539,7 +577,7 @@ impl State {
             vertex: wgpu::VertexState {
                 module: &splats_shader,
                 entry_point: Some("vs_main"),
-                buffers: &[Some(centroid_vertex_layout())],
+                buffers: &[Some(model::SplatVertex::desc())],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -585,8 +623,8 @@ impl State {
             is_surface_configured: false,
             // render_pipeline,
             splat_pipeline,
-            centroid_buffer,
-            num_centroids,
+            splat_buffer,
+            num_splats,
             scene,
             // obj_model,
             camera,
@@ -713,11 +751,11 @@ impl State {
             //     &self.camera_bind_group,
             // );
 
-            // Draw the Gaussian splat centroids as white points.
+            // Draw the Gaussian splats, colored from their spherical harmonics.
             render_pass.set_pipeline(&self.splat_pipeline);
             render_pass.set_bind_group(0, &self.camera_bind_group, &[]);
-            render_pass.set_vertex_buffer(0, self.centroid_buffer.slice(..));
-            render_pass.draw(0..self.num_centroids, 0..1);
+            render_pass.set_vertex_buffer(0, self.splat_buffer.slice(..));
+            render_pass.draw(0..self.num_splats, 0..1);
         }
 
         self.queue.submit(iter::once(encoder.finish()));
