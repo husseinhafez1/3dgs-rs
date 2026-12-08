@@ -247,7 +247,6 @@ pub struct State {
 
 impl State {
     async fn new(window: Arc<Window>) -> anyhow::Result<State> {
-        let startup_time = std::time::Instant::now();
         let size = window.inner_size();
 
         // The instance is a handle to our GPU
@@ -335,7 +334,6 @@ impl State {
             })
             .await
             .unwrap();
-        log::warn!("device init: {:?}", startup_time.elapsed());
 
         log::warn!("Surface");
         let surface_caps = surface.get_capabilities(&adapter);
@@ -468,11 +466,8 @@ impl State {
         //         .unwrap();
 
         log::warn!("Load splat scene");
-        let load_start = std::time::Instant::now();
         let scene = model::load_ply(concat!(env!("CARGO_MANIFEST_DIR"), "/src/scene.ply"))?;
-        log::warn!("load_ply: {:?}", load_start.elapsed());
 
-        let vertex_start = std::time::Instant::now();
         let mut splat_vertices: Vec<model::SplatVertex> =
             Vec::with_capacity(scene.splats.len());
         for splat in &scene.splats {
@@ -489,12 +484,6 @@ impl State {
             usage: wgpu::BufferUsages::VERTEX,
         });
         let num_splats = splat_vertices.len() as u32;
-        log::warn!(
-            "splat vertices + buffer: {:?} ({} splats, {} MB)",
-            vertex_start.elapsed(),
-            num_splats,
-            std::mem::size_of_val(splat_vertices.as_slice()) / (1024 * 1024)
-        );
 
         // let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         //     label: Some("shader.wgsl"),
@@ -575,7 +564,6 @@ impl State {
         });
         */
 
-        let pipeline_start = std::time::Instant::now();
         let splat_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Splat Pipeline Layout"),
@@ -626,9 +614,6 @@ impl State {
             multiview_mask: None,
             cache: None,
         });
-        log::warn!("pipeline creation: {:?}", pipeline_start.elapsed());
-        log::warn!("State::new total: {:?}", startup_time.elapsed());
-
         Ok(Self {
             surface,
             device,

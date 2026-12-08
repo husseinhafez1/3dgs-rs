@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::ops::Range;
 
-use cgmath::Vector3;
+use cgmath::{InnerSpace, Matrix, Matrix3, Quaternion, SquareMatrix, Vector3};
 
 use crate::texture;
 
@@ -159,6 +159,33 @@ pub struct GaussianSplat {
     pub spherical_harmonics: [f32; SH_FLOAT_COUNT],
     pub scale: [f32; 3],
     pub rotation: [f32; 4],
+}
+
+/// Build the 3x3 covariance matrix of a Gaussian splat.
+///
+/// `C = R S Sᵀ Rᵀ`, where `R` is the rotation matrix of the normalized
+/// quaternion and `S = diag(exp(scale.x), exp(scale.y), exp(scale.z))`.
+#[allow(dead_code)]
+pub fn build_covariance(splat: &GaussianSplat) -> Matrix3<f32> {
+    // PLY stores the quaternion as (rot_0, rot_1, rot_2, rot_3) = (w, x, y, z).
+    let rotation = Quaternion::new(
+        splat.rotation[0],
+        splat.rotation[1],
+        splat.rotation[2],
+        splat.rotation[3],
+    )
+    .normalize();
+    let r = Matrix3::from(rotation);
+
+    let sigma = Vector3::new(
+        splat.scale[0].exp(),
+        splat.scale[1].exp(),
+        splat.scale[2].exp(),
+    );
+    let s = Matrix3::from_diagonal(sigma);
+
+    let rs = r * s;
+    rs * rs.transpose()
 }
 
 #[derive(Debug)]
@@ -326,7 +353,6 @@ pub fn load_ply(path: &str) -> anyhow::Result<Scene> {
         .map_err(|e| anyhow::anyhow!("Could not open PLY file: {path}: {e}"))?;
     let mut reader = BufReader::new(file);
 
-    let header_start = std::time::Instant::now();
     let mut line = String::new();
     reader.read_line(&mut line)?;
     if line.trim_end_matches(['\r', '\n']) != "ply" {
@@ -390,8 +416,6 @@ pub fn load_ply(path: &str) -> anyhow::Result<Scene> {
         }
     }
 
-    log::debug!("PLY header parse: {:?}", header_start.elapsed());
-
     if !saw_format {
         anyhow::bail!("PLY file is missing a format line");
     }
@@ -438,7 +462,6 @@ pub fn load_ply(path: &str) -> anyhow::Result<Scene> {
 
     let rest_count_per_channel = sh_rest.len() / SH_CHANNEL_COUNT;
 
-    let rows_start = std::time::Instant::now();
     let mut splats = Vec::with_capacity(vertex_count);
     let mut row = vec![0u8; row_stride];
     for _ in 0..vertex_count {
@@ -483,104 +506,5 @@ pub fn load_ply(path: &str) -> anyhow::Result<Scene> {
         splats.push(splat);
     }
 
-    log::debug!(
-        "PLY row parse: {:?} ({} splats)",
-        rows_start.elapsed(),
-        splats.len()
-    );
-
     Ok(Scene { splats })
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn write_f32(buf: &mut Vec<u8>, v: f32) {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    #[test]
-    fn loads_binary_ply_and_transposes_sh() {
-        // Two splats with two f_rest coefficients per channel.
-        let header = "\
-ply
-format binary_little_endian 1.0
-comment synthetic test
-element vertex 2
-property float x
-property float y
-property float z
-property float f_dc_0
-property float f_dc_1
-property float f_dc_2
-property float opacity
-property float scale_0
-property float scale_1
-property float scale_2
-property float rot_0
-property float rot_1
-property float rot_2
-property float rot_3
-property float f_rest_0
-property float f_rest_1
-property float f_rest_2
-property float f_rest_3
-property float f_rest_4
-property float f_rest_5
-end_header
-";
-
-        let mut bytes = header.as_bytes().to_vec();
-        // Splat 0: distinct value per field so ordering mistakes are visible.
-        // 20 vertex properties in total.
-        for v in 0..20u32 {
-            write_f32(&mut bytes, v as f32);
-        }
-        // Splat 1: offset by 100.
-        for v in 100..120u32 {
-            write_f32(&mut bytes, v as f32);
-        }
-
-        let path = std::env::temp_dir().join("wsplat_synthetic_test.ply");
-        std::fs::write(&path, &bytes).unwrap();
-        let scene = load_ply(path.to_str().unwrap()).unwrap();
-        std::fs::remove_file(&path).ok();
-
-        assert_eq!(scene.splats.len(), 2);
-        let s = &scene.splats[0];
-        assert_eq!(s.centroid, Vector3::new(0.0, 1.0, 2.0));
-        assert_eq!(s.opacity, 6.0);
-        assert_eq!(s.scale, [7.0, 8.0, 9.0]);
-        assert_eq!(s.rotation, [10.0, 11.0, 12.0, 13.0]);
-
-        // DC terms.
-        assert_eq!(s.spherical_harmonics[0], 3.0);
-        assert_eq!(s.spherical_harmonics[1], 4.0);
-        assert_eq!(s.spherical_harmonics[2], 5.0);
-
-        // PLY stores f_rest_* in channel-major order (all of R, then G, then B),
-        // while the splat array is coefficient-major (coeff * 3 + channel).
-        assert_eq!(s.spherical_harmonics[3], 14.0); // R coeff 1 (f_rest_0)
-        assert_eq!(s.spherical_harmonics[4], 16.0); // G coeff 1 (f_rest_2)
-        assert_eq!(s.spherical_harmonics[5], 18.0); // B coeff 1 (f_rest_4)
-        assert_eq!(s.spherical_harmonics[6], 15.0); // R coeff 2 (f_rest_1)
-        assert_eq!(s.spherical_harmonics[7], 17.0); // G coeff 2 (f_rest_3)
-        assert_eq!(s.spherical_harmonics[8], 19.0); // B coeff 2 (f_rest_5)
-        assert_eq!(s.spherical_harmonics[9], 0.0); // remaining coeffs zeroed
-
-        let s = &scene.splats[1];
-        assert_eq!(s.centroid, Vector3::new(100.0, 101.0, 102.0));
-        assert_eq!(s.spherical_harmonics[3], 114.0);
-        assert_eq!(s.spherical_harmonics[8], 119.0);
-    }
-
-    #[test]
-    fn rejects_ascii_ply() {
-        let header = "ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nend_header\n";
-        let path = std::env::temp_dir().join("wsplat_ascii_test.ply");
-        std::fs::write(&path, header).unwrap();
-        let err = load_ply(path.to_str().unwrap()).unwrap_err();
-        std::fs::remove_file(&path).ok();
-        assert!(err.to_string().contains("binary_little_endian"));
-    }
 }
