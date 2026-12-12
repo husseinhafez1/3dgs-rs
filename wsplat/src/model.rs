@@ -138,7 +138,6 @@ where
     }
 }
 
-
 #[allow(dead_code)]
 const SH_COUNT: i32 = 16;
 #[allow(dead_code)]
@@ -413,9 +412,7 @@ pub fn load_ply(path: &str) -> anyhow::Result<Scene> {
         }
     }
     if lookup.contains_key(&format!("f_rest_{SH_REST_FLOAT_COUNT}")) {
-        anyhow::bail!(
-            "PLY has more spherical harmonic coefficients than this tutorial loads"
-        );
+        anyhow::bail!("PLY has more spherical harmonic coefficients than this tutorial loads");
     }
 
     if sh_rest.len() % SH_CHANNEL_COUNT != 0 {

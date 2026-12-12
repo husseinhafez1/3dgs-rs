@@ -17,27 +17,15 @@ use winit::platform::web::EventLoopExtWebSys;
 
 mod model;
 // mod resources;
+mod camera;
 mod texture;
 
 // use model::{DrawModel, Vertex};
 
-#[rustfmt::skip]
-pub const OPENGL_TO_WGPU_MATRIX: cgmath::Matrix4<f32> = cgmath::Matrix4::from_cols(
-    cgmath::Vector4::new(1.0, 0.0, 0.0, 0.0),
-    cgmath::Vector4::new(0.0, 1.0, 0.0, 0.0),
-    cgmath::Vector4::new(0.0, 0.0, 0.5, 0.0),
-    cgmath::Vector4::new(0.0, 0.0, 0.5, 1.0),
-);
-
 // const NUM_INSTANCES_PER_ROW: u32 = 10;
 
 /// Corners of the screen-aligned quad used to rasterize each splat.
-const SPLAT_QUAD_CORNERS: &[[f32; 2]] = &[
-    [-1.0, -1.0],
-    [1.0, -1.0],
-    [-1.0, 1.0],
-    [1.0, 1.0],
-];
+const SPLAT_QUAD_CORNERS: &[[f32; 2]] = &[[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]];
 
 /// One entry in the per-frame back-to-front splat ordering.
 #[derive(Copy, Clone, Debug)]
@@ -55,27 +43,6 @@ fn splat_quad_layout() -> wgpu::VertexBufferLayout<'static> {
             shader_location: 0,
             format: wgpu::VertexFormat::Float32x2,
         }],
-    }
-}
-
-#[derive(Debug)]
-struct Camera {
-    eye: cgmath::Point3<f32>,
-    target: cgmath::Point3<f32>,
-    up: cgmath::Vector3<f32>,
-    aspect: f32,
-    fovy: f32,
-    znear: f32,
-    zfar: f32,
-}
-
-impl Camera {
-    fn build_view_matrix(&self) -> cgmath::Matrix4<f32> {
-        cgmath::Matrix4::look_at_rh(self.eye, self.target, self.up)
-    }
-
-    fn build_projection_matrix(&self) -> cgmath::Matrix4<f32> {
-        cgmath::perspective(cgmath::Deg(self.fovy), self.aspect, self.znear, self.zfar)
     }
 }
 
@@ -102,99 +69,20 @@ impl CameraUniform {
         }
     }
 
-    fn update_view_proj(&mut self, camera: &Camera, width: u32, height: u32) {
-        let view = camera.build_view_matrix();
-        let projection = camera.build_projection_matrix();
-        self.view_proj = (OPENGL_TO_WGPU_MATRIX * projection * view).into();
+    fn update_view_proj(
+        &mut self,
+        camera: &camera::Camera,
+        projection: &camera::Projection,
+        width: u32,
+        height: u32,
+    ) {
+        let view = camera.calc_matrix();
+        let projection = projection.calc_matrix();
+        self.view_proj = (projection * view).into();
         self.view = view.into();
         self.projection = projection.into();
-        self.view_pos = [camera.eye.x, camera.eye.y, camera.eye.z, 0.0];
+        self.view_pos = camera.position.to_homogeneous().into();
         self.viewport_size = [width as f32, height as f32, 0.0, 0.0];
-    }
-}
-
-struct CameraController {
-    speed: f32,
-    is_up_pressed: bool,
-    is_down_pressed: bool,
-    is_forward_pressed: bool,
-    is_backward_pressed: bool,
-    is_left_pressed: bool,
-    is_right_pressed: bool,
-}
-
-impl CameraController {
-    fn new(speed: f32) -> Self {
-        Self {
-            speed,
-            is_up_pressed: false,
-            is_down_pressed: false,
-            is_forward_pressed: false,
-            is_backward_pressed: false,
-            is_left_pressed: false,
-            is_right_pressed: false,
-        }
-    }
-
-    fn handle_key(&mut self, key: KeyCode, is_pressed: bool) -> bool {
-        match key {
-            KeyCode::Space => {
-                self.is_up_pressed = is_pressed;
-                true
-            }
-            KeyCode::ShiftLeft => {
-                self.is_down_pressed = is_pressed;
-                true
-            }
-            KeyCode::KeyW | KeyCode::ArrowUp => {
-                self.is_forward_pressed = is_pressed;
-                true
-            }
-            KeyCode::KeyA | KeyCode::ArrowLeft => {
-                self.is_left_pressed = is_pressed;
-                true
-            }
-            KeyCode::KeyS | KeyCode::ArrowDown => {
-                self.is_backward_pressed = is_pressed;
-                true
-            }
-            KeyCode::KeyD | KeyCode::ArrowRight => {
-                self.is_right_pressed = is_pressed;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn update_camera(&self, camera: &mut Camera) {
-        let forward = camera.target - camera.eye;
-        let forward_norm = forward.normalize();
-        let forward_mag = forward.magnitude();
-
-        // Prevents glitching when camera gets too close to the
-        // center of the scene.
-        if self.is_forward_pressed && forward_mag > self.speed {
-            camera.eye += forward_norm * self.speed;
-        }
-        if self.is_backward_pressed {
-            camera.eye -= forward_norm * self.speed;
-        }
-
-        let right = forward_norm.cross(camera.up);
-
-        // Redo radius calc in case the up/ down is pressed.
-        let forward = camera.target - camera.eye;
-        let forward_mag = forward.magnitude();
-
-        if self.is_right_pressed {
-            // Rescale the distance between the target and eye so
-            // that it doesn't change. The eye therefore still
-            // lies on the circle made by the target and eye.
-            camera.eye = camera.target - (forward + right * self.speed).normalize() * forward_mag;
-        }
-        if self.is_left_pressed {
-            camera.eye = camera.target - (forward - right * self.speed).normalize() * forward_mag;
-        }
     }
 }
 
@@ -280,16 +168,19 @@ pub struct State {
     sorted_spherical_harmonics: Vec<f32>,
     scene: model::Scene,
     // obj_model: model::Model,
-    camera: Camera,
-    camera_controller: CameraController,
+    camera: camera::Camera,
+    projection: camera::Projection,
+    camera_controller: camera::CameraController,
     camera_uniform: CameraUniform,
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
+    last_render_time: instant::Instant,
     // instances: Vec<Instance>,
     // #[allow(dead_code)]
     // instance_buffer: wgpu::Buffer,
     depth_texture: texture::Texture,
     window: Arc<Window>,
+    mouse_pressed: bool,
 }
 
 impl State {
@@ -430,19 +321,13 @@ impl State {
             });
         */
 
-        let camera = Camera {
-            eye: (0.0, 5.0, -10.0).into(),
-            target: (0.0, 0.0, 0.0).into(),
-            up: -cgmath::Vector3::unit_y(),
-            aspect: config.width as f32 / config.height as f32,
-            fovy: 45.0,
-            znear: 0.1,
-            zfar: 100.0,
-        };
-        let camera_controller = CameraController::new(0.2);
+        let camera = camera::Camera::new((0.0, 5.0, -10.0), cgmath::Deg(90.0), cgmath::Deg(-20.0));
+        let projection =
+            camera::Projection::new(config.width, config.height, cgmath::Deg(45.0), 0.1, 100.0);
+        let camera_controller = camera::CameraController::new(0.2, 0.2);
 
         let mut camera_uniform = CameraUniform::new();
-        camera_uniform.update_view_proj(&camera, config.width, config.height);
+        camera_uniform.update_view_proj(&camera, &projection, config.width, config.height);
 
         let camera_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Camera Buffer"),
@@ -533,8 +418,7 @@ impl State {
         log::warn!("Load splat scene");
         let scene = model::load_ply(concat!(env!("CARGO_MANIFEST_DIR"), "/src/scene.ply"))?;
 
-        let mut splat_instances: Vec<model::GpuGaussian> =
-            Vec::with_capacity(scene.splats.len());
+        let mut splat_instances: Vec<model::GpuGaussian> = Vec::with_capacity(scene.splats.len());
         let mut splat_sh_data: Vec<f32> =
             Vec::with_capacity(scene.splats.len() * model::SH_FLOAT_COUNT);
         for splat in &scene.splats {
@@ -670,10 +554,7 @@ impl State {
             vertex: wgpu::VertexState {
                 module: &splats_shader,
                 entry_point: Some("vs_main"),
-                buffers: &[
-                    Some(splat_quad_layout()),
-                    Some(model::GpuGaussian::desc()),
-                ],
+                buffers: &[Some(splat_quad_layout()), Some(model::GpuGaussian::desc())],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -733,6 +614,7 @@ impl State {
             scene,
             // obj_model,
             camera,
+            projection,
             camera_controller,
             camera_buffer,
             camera_bind_group,
@@ -741,6 +623,8 @@ impl State {
             // instance_buffer,
             depth_texture,
             window,
+            mouse_pressed: false,
+            last_render_time: instant::Instant::now(),
         };
 
         // Optional one-shot offscreen capture for debugging the render:
@@ -772,8 +656,7 @@ impl State {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: self.config.format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_SRC,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
@@ -882,13 +765,7 @@ impl State {
             }
         }
 
-        image::save_buffer(
-            path,
-            &rgba,
-            width,
-            height,
-            image::ColorType::Rgba8,
-        )?;
+        image::save_buffer(path, &rgba, width, height, image::ColorType::Rgba8)?;
 
         Ok(())
     }
@@ -902,7 +779,7 @@ impl State {
             self.config.width = width;
             self.config.height = height;
             self.is_surface_configured = true;
-            self.camera.aspect = self.config.width as f32 / self.config.height as f32;
+            self.projection.resize(width, height);
             self.surface.configure(&self.device, &self.config);
             self.depth_texture =
                 texture::Texture::create_depth_texture(&self.device, &self.config, "depth_texture");
@@ -912,14 +789,29 @@ impl State {
         if key == KeyCode::Escape && pressed {
             event_loop.exit();
         } else {
-            self.camera_controller.handle_key(key, pressed);
+            self.camera_controller.process_keyboard(
+                key,
+                if pressed {
+                    ElementState::Pressed
+                } else {
+                    ElementState::Released
+                },
+            );
         }
     }
 
     fn update(&mut self) {
-        self.camera_controller.update_camera(&mut self.camera);
-        self.camera_uniform
-            .update_view_proj(&self.camera, self.config.width, self.config.height);
+        let now = instant::Instant::now();
+        let dt = now - self.last_render_time;
+        self.last_render_time = now;
+
+        self.camera_controller.update_camera(&mut self.camera, dt);
+        self.camera_uniform.update_view_proj(
+            &self.camera,
+            &self.projection,
+            self.config.width,
+            self.config.height,
+        );
         self.queue.write_buffer(
             &self.camera_buffer,
             0,
@@ -931,18 +823,13 @@ impl State {
     /// Sort splats back-to-front by camera-space depth and upload the reordered
     /// instance and SH buffers.
     fn sort_and_upload_splats(&mut self) {
-        let view = self.camera.build_view_matrix();
+        let view = self.camera.calc_matrix();
         let splats = &self.scene.splats;
 
         self.sort_entries.clear();
         for (index, splat) in splats.iter().enumerate() {
             let camera_centroid = view
-                * cgmath::Vector4::new(
-                    splat.centroid.x,
-                    splat.centroid.y,
-                    splat.centroid.z,
-                    1.0,
-                );
+                * cgmath::Vector4::new(splat.centroid.x, splat.centroid.y, splat.centroid.z, 1.0);
 
             self.sort_entries.push(SplatSortEntry {
                 camera_z: camera_centroid.z,
@@ -993,9 +880,7 @@ impl State {
 
         let output = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(surface_texture) => surface_texture,
-            wgpu::CurrentSurfaceTexture::Suboptimal(surface_texture) => {
-                surface_texture
-            }
+            wgpu::CurrentSurfaceTexture::Suboptimal(surface_texture) => surface_texture,
             wgpu::CurrentSurfaceTexture::Timeout
             | wgpu::CurrentSurfaceTexture::Occluded
             | wgpu::CurrentSurfaceTexture::Validation => {
@@ -1128,13 +1013,15 @@ impl ApplicationHandler<State> for App {
         {
             if let Some(proxy) = self.proxy.take() {
                 wasm_bindgen_futures::spawn_local(async move {
-                    assert!(proxy
-                        .send_event(
-                            State::new(window)
-                                .await
-                                .expect("Unable to create canvas!!!")
-                        )
-                        .is_ok())
+                    assert!(
+                        proxy
+                            .send_event(
+                                State::new(window)
+                                    .await
+                                    .expect("Unable to create canvas!!!")
+                            )
+                            .is_ok()
+                    )
                 });
             }
         }
@@ -1178,11 +1065,14 @@ impl ApplicationHandler<State> for App {
                     }
                 }
             }
-            WindowEvent::MouseInput { state, button, .. } => match (button, state.is_pressed()) {
-                (MouseButton::Left, true) => {}
-                (MouseButton::Left, false) => {}
-                _ => {}
-            },
+            WindowEvent::MouseInput {
+                state: button_state,
+                button: MouseButton::Left,
+                ..
+            } => state.mouse_pressed = button_state.is_pressed(),
+            WindowEvent::MouseWheel { delta, .. } => {
+                state.camera_controller.handle_mouse_scroll(&delta);
+            }
             WindowEvent::KeyboardInput {
                 event:
                     KeyEvent {
@@ -1193,6 +1083,19 @@ impl ApplicationHandler<State> for App {
                 ..
             } => state.handle_key(event_loop, code, key_state.is_pressed()),
             _ => {}
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: winit::event::DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let (Some(state), DeviceEvent::MouseMotion { delta }) = (&mut self.state, event) {
+            if state.mouse_pressed {
+                state.camera_controller.handle_mouse(delta.0, delta.1);
+            }
         }
     }
 }
