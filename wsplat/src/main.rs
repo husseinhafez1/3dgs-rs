@@ -1,4 +1,4 @@
-use std::{iter, sync::Arc};
+use std::{iter, path::PathBuf, sync::Arc};
 
 use cgmath::prelude::*;
 use wgpu::util::DeviceExt;
@@ -180,12 +180,12 @@ pub struct State {
 }
 
 impl State {
-    async fn new(window: Arc<Window>) -> anyhow::Result<State> {
+    async fn new(window: Arc<Window>, scene_path: Option<PathBuf>) -> anyhow::Result<State> {
         let size = window.inner_size();
 
         // The instance is a handle to our GPU
         // BackendBit::PRIMARY => Vulkan + Metal + DX12 + Browser WebGPU
-        log::warn!("WGPU setup");
+        log::info!("WGPU setup");
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             #[cfg(not(target_arch = "wasm32"))]
             backends: wgpu::Backends::PRIMARY,
@@ -239,7 +239,7 @@ impl State {
             .await?;
 
         let adapter_info = adapter.get_info();
-        log::warn!(
+        log::info!(
             "Using adapter: {} ({:?}, {:?}) pci={} driver={} {}",
             adapter_info.name,
             adapter_info.device_type,
@@ -249,7 +249,7 @@ impl State {
             adapter_info.driver_info
         );
 
-        log::warn!("device and queue");
+        log::info!("device and queue");
         // The default storage-binding limit (128 MiB) and buffer limit
         // (256 MiB) are too small for multi-million-splat scenes: each splat
         // needs 192 bytes of SH data, so ~700k splats already exceed the
@@ -264,7 +264,7 @@ impl State {
             limits.max_storage_buffer_binding_size =
                 adapter_limits.max_storage_buffer_binding_size;
             limits.max_buffer_size = adapter_limits.max_buffer_size;
-            log::warn!(
+            log::info!(
                 "Limits: max_storage_buffer_binding_size={}, max_buffer_size={}",
                 limits.max_storage_buffer_binding_size,
                 limits.max_buffer_size
@@ -285,7 +285,7 @@ impl State {
             .await
             .unwrap();
 
-        log::warn!("Surface");
+        log::info!("Surface");
         let surface_caps = surface.get_capabilities(&adapter);
         // Shader code in this tutorial assumes an Srgb surface texture. Using a different
         // one will result all the colors comming out darker. If you want to support non
@@ -450,8 +450,15 @@ impl State {
         //         .await
         //         .unwrap();
 
-        log::warn!("Load splat scene");
-        let scene = model::load_ply(concat!(env!("CARGO_MANIFEST_DIR"), "/src/scene.ply"))?;
+        // First CLI argument is the scene path; fall back to the bundled default.
+        let scene_path = scene_path.unwrap_or_else(|| {
+            PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src/scene.ply"))
+        });
+        let scene_path = scene_path.into_os_string().into_string().map_err(|path| {
+            anyhow::anyhow!("Scene path is not valid UTF-8: {}", path.to_string_lossy())
+        })?;
+        log::info!("Load splat scene: {scene_path}");
+        let scene = model::load_ply(&scene_path)?;
 
         let mut splat_instances: Vec<model::GpuGaussian> = Vec::with_capacity(scene.splats.len());
         let mut splat_sh_data: Vec<f32> =
@@ -985,14 +992,19 @@ pub struct App {
     #[cfg(target_arch = "wasm32")]
     proxy: Option<winit::event_loop::EventLoopProxy<State>>,
     state: Option<State>,
+    scene_path: Option<PathBuf>,
 }
 
 impl App {
-    pub fn new(#[cfg(target_arch = "wasm32")] event_loop: &EventLoop<State>) -> Self {
+    pub fn new(
+        scene_path: Option<PathBuf>,
+        #[cfg(target_arch = "wasm32")] event_loop: &EventLoop<State>,
+    ) -> Self {
         #[cfg(target_arch = "wasm32")]
         let proxy = Some(event_loop.create_proxy());
         Self {
             state: None,
+            scene_path,
             #[cfg(target_arch = "wasm32")]
             proxy,
         }
@@ -1024,7 +1036,9 @@ impl ApplicationHandler<State> for App {
         {
             // If we are not on web we can use pollster to
             // await the
-            self.state = Some(pollster::block_on(State::new(window)).unwrap());
+            self.state = Some(
+                pollster::block_on(State::new(window, self.scene_path.take())).unwrap(),
+            );
         }
 
         #[cfg(target_arch = "wasm32")]
@@ -1034,7 +1048,7 @@ impl ApplicationHandler<State> for App {
                     assert!(
                         proxy
                             .send_event(
-                                State::new(window)
+                                State::new(window, None)
                                     .await
                                     .expect("Unable to create canvas!!!")
                             )
@@ -1128,15 +1142,21 @@ pub fn run() -> anyhow::Result<()> {
         console_log::init_with_level(log::Level::Info).unwrap_throw();
     }
 
+    // On native, the first CLI argument is the PLY scene to render.
+    #[cfg(not(target_arch = "wasm32"))]
+    let scene_path = std::env::args().nth(1).map(PathBuf::from);
+    #[cfg(target_arch = "wasm32")]
+    let scene_path: Option<PathBuf> = None;
+
     let event_loop = EventLoop::with_user_event().build()?;
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let mut app = App::new();
+        let mut app = App::new(scene_path);
         event_loop.run_app(&mut app)?;
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let app = App::new(&event_loop);
+        let app = App::new(scene_path, &event_loop);
         event_loop.spawn_app(app);
     }
 

@@ -15,9 +15,23 @@ Tested with ~1 million splats rendered in real time:
 
 Tested on an NVIDIA GeForce RTX 2070 Max-Q, 8 GB VRAM on Fedora Linux 44 using the Vulkan API (wgpu)
 
-## Run
+## Requirements
+
+- `make`
+- [Rust](https://rustup.rs/) (stable) with Cargo
+- A GPU with a Vulkan (Linux/Windows), Metal (macOS), or DX12 driver
+
+## Usage
 
 ```bash
-cd wsplat
-cargo run --release
+make                          # run the release build (default)
+make run SCENE=path/to.ply    # run a specific scene
+make run-debug SCENE=...      # run the debug build
+make build                    # build the release binary
+make install                  # install `wsplat` to ~/.cargo/bin
+make help                     # list all targets
 ```
+
+`SCENE` is passed to the renderer as its first argument. When omitted, it
+falls back to `wsplat/src/scene.ply`. Set `LOG=debug` (or `LOG=info`) to
+change the log level.
