@@ -18,22 +18,29 @@ struct CameraUniform {
 @group(0) @binding(0)
 var<uniform> camera: CameraUniform;
 
+struct GpuGaussian {
+    centroid: vec3<f32>,
+    opacity: f32,
+    scale: vec3<f32>,
+    rotation: vec4<f32>,
+};
+
 // 48 spherical-harmonic floats per splat, coefficient-major
-// (`coeff * 3 + channel`). Indexed by instance index.
+// (`coeff * 3 + channel`). Indexed by the original splat index.
 @group(1) @binding(0)
 var<storage, read> spherical_harmonics: array<f32>;
+
+// Back-to-front permutation produced by the radix sort. Indexed by instance.
+@group(1) @binding(1)
+var<storage, read> sorted_indices: array<u32>;
+
+// Original (unsorted) per-splat data. Indexed by the sorted permutation.
+@group(1) @binding(2)
+var<storage, read> gaussians: array<GpuGaussian>;
 
 struct VertexInput {
     // (-1,-1), (1,-1), (-1,1), (1,1)
     @location(0) quad_corner: vec2<f32>,
-    // World-space splat center.
-    @location(1) centroid: vec3<f32>,
-    // Raw (pre-sigmoid) opacity.
-    @location(2) opacity: f32,
-    // Raw (pre-exp) scale along the splat's local axes.
-    @location(3) scale: vec3<f32>,
-    // Quaternion as stored in the PLY: (w, x, y, z).
-    @location(4) rotation: vec4<f32>,
 };
 
 struct VertexOutput {
@@ -163,16 +170,18 @@ fn project_covariance_to_screen(
 
 @vertex
 fn vs_main(
-    model: VertexInput,
+    input: VertexInput,
     @builtin(instance_index) instance_index: u32,
 ) -> VertexOutput {
-    let centroid = model.centroid;
-    let raw_opacity = model.opacity;
+    let splat_index = sorted_indices[instance_index];
+    let gaussian = gaussians[splat_index];
+    let centroid = gaussian.centroid;
+    let raw_opacity = gaussian.opacity;
 
     let center_camera = (camera.view * vec4<f32>(centroid, 1.0)).xyz;
 
     var out: VertexOutput;
-    out.splat_coord = model.quad_corner;
+    out.splat_coord = input.quad_corner;
 
     // Points at or behind the camera have no meaningful projection. Emit a
     // degenerate quad that is clipped away.
@@ -186,7 +195,7 @@ fn vs_main(
     let clip = camera.view_proj * vec4<f32>(centroid, 1.0);
     let ndc = clip.xyz / clip.w;
 
-    let cov3d = build_covariance_3d(model.scale, model.rotation);
+    let cov3d = build_covariance_3d(gaussian.scale, gaussian.rotation);
     let cov2d = project_covariance_to_screen(center_camera, cov3d);
 
     // Small regularization keeps the matrix well-conditioned for thin splats.
@@ -216,7 +225,7 @@ fn vs_main(
     let b2 = 3.0 * sqrt(lam2) * e2;
 
     // Quad corner offset converted from pixels to NDC.
-    let delta_pixel = model.quad_corner.x * b1 + model.quad_corner.y * b2;
+    let delta_pixel = input.quad_corner.x * b1 + input.quad_corner.y * b2;
     let delta_ndc = delta_pixel / (camera.viewport_size.xy * 0.5);
 
     // Preserve the splat's depth and w so the quad is clipped and depth-tested
@@ -229,7 +238,7 @@ fn vs_main(
 
     // View direction, matching the standard 3DGS convention (splat - camera).
     let dir = normalize(centroid - camera.view_pos.xyz);
-    let sh_base = instance_index * 48u;
+    let sh_base = splat_index * 48u;
 
     var rgb = vec3<f32>(0.5);
     for (var i = 0u; i < 16u; i = i + 1u) {

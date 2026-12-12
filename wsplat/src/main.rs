@@ -18,6 +18,7 @@ use winit::platform::web::EventLoopExtWebSys;
 mod model;
 // mod resources;
 mod camera;
+mod sort;
 mod texture;
 
 // use model::{DrawModel, Vertex};
@@ -26,13 +27,6 @@ mod texture;
 
 /// Corners of the screen-aligned quad used to rasterize each splat.
 const SPLAT_QUAD_CORNERS: &[[f32; 2]] = &[[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]];
-
-/// One entry in the per-frame back-to-front splat ordering.
-#[derive(Copy, Clone, Debug)]
-struct SplatSortEntry {
-    camera_z: f32,
-    splat_index: u32,
-}
 
 fn splat_quad_layout() -> wgpu::VertexBufferLayout<'static> {
     wgpu::VertexBufferLayout {
@@ -157,15 +151,17 @@ pub struct State {
     is_surface_configured: bool,
     // render_pipeline: wgpu::RenderPipeline,
     splat_pipeline: wgpu::RenderPipeline,
+    // Kept alive for the splat bind group.
+    #[allow(dead_code)]
     splat_buffer: wgpu::Buffer,
     quad_buffer: wgpu::Buffer,
+    #[allow(dead_code)]
     splat_sh_buffer: wgpu::Buffer,
     splat_sh_bind_group: wgpu::BindGroup,
     num_splats: u32,
-    // Reused per-frame scratch buffers for back-to-front sorting/upload.
-    sort_entries: Vec<SplatSortEntry>,
-    sorted_gaussians: Vec<model::GpuGaussian>,
-    sorted_spherical_harmonics: Vec<f32>,
+    compute_pipeline: wgpu::ComputePipeline,
+    radix_sort: sort::RadixSort,
+    sort_keys: Vec<u32>,
     scene: model::Scene,
     // obj_model: model::Model,
     camera: camera::Camera,
@@ -254,18 +250,34 @@ impl State {
         );
 
         log::warn!("device and queue");
+        // The default storage-binding limit (128 MiB) and buffer limit
+        // (256 MiB) are too small for multi-million-splat scenes: each splat
+        // needs 192 bytes of SH data, so ~700k splats already exceed the
+        // binding cap. On native, ask for what the adapter actually supports.
+        let required_limits = if cfg!(target_arch = "wasm32") {
+            // WebGL doesn't support all of wgpu's features, so if
+            // we're building for the web we'll have to disable some.
+            wgpu::Limits::downlevel_webgl2_defaults()
+        } else {
+            let adapter_limits = adapter.limits();
+            let mut limits = wgpu::Limits::default();
+            limits.max_storage_buffer_binding_size =
+                adapter_limits.max_storage_buffer_binding_size;
+            limits.max_buffer_size = adapter_limits.max_buffer_size;
+            log::warn!(
+                "Limits: max_storage_buffer_binding_size={}, max_buffer_size={}",
+                limits.max_storage_buffer_binding_size,
+                limits.max_buffer_size
+            );
+            limits
+        };
+
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: None,
                 required_features: wgpu::Features::empty(),
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                // WebGL doesn't support all of wgpu's features, so if
-                // we're building for the web we'll have to disable some.
-                required_limits: if cfg!(target_arch = "wasm32") {
-                    wgpu::Limits::downlevel_webgl2_defaults()
-                } else {
-                    wgpu::Limits::default()
-                },
+                required_limits,
                 memory_hints: Default::default(),
                 trace: wgpu::Trace::Off,
                 default_queue: wgpu::QueueDescriptor::default(),
@@ -324,7 +336,9 @@ impl State {
         let camera = camera::Camera::new((0.0, 5.0, -10.0), cgmath::Deg(90.0), cgmath::Deg(-20.0));
         let projection =
             camera::Projection::new(config.width, config.height, cgmath::Deg(45.0), 0.1, 100.0);
-        let camera_controller = camera::CameraController::new(0.2, 0.2);
+        // `speed` is in world units per second; `sensitivity` is radians per
+        // mouse pixel.
+        let camera_controller = camera::CameraController::new(2.4, 0.01);
 
         let mut camera_uniform = CameraUniform::new();
         camera_uniform.update_view_proj(&camera, &projection, config.width, config.height);
@@ -382,22 +396,43 @@ impl State {
                 label: Some("camera_bind_group_layout"),
             });
 
-        // Spherical-harmonic coefficients are too large to fit alongside the
-        // per-splat core attributes, so they live in a read-only storage
-        // buffer indexed by instance index.
+        // Splat data and spherical harmonics live in storage buffers and are
+        // indexed through the back-to-front permutation produced on the GPU.
         let splat_sh_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("splat_sh_bind_group_layout"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
                     },
-                    count: None,
-                }],
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
             });
 
         let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -426,6 +461,7 @@ impl State {
                 centroid: [splat.centroid.x, splat.centroid.y, splat.centroid.z],
                 opacity: splat.opacity,
                 scale: splat.scale,
+                _pad: 0.0,
                 rotation: splat.rotation,
             });
             splat_sh_data.extend_from_slice(&splat.spherical_harmonics);
@@ -434,7 +470,7 @@ impl State {
         let splat_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Splat Instance Buffer"),
             contents: bytemuck::cast_slice(&splat_instances),
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         let num_splats = splat_instances.len() as u32;
 
@@ -444,13 +480,26 @@ impl State {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
+        let compute_pipeline = sort::create_pipeline(&device);
+        let radix_sort = sort::RadixSort::new(&device, &compute_pipeline, num_splats);
+
         let splat_sh_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("splat_sh_bind_group"),
             layout: &splat_sh_bind_group_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: splat_sh_buffer.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: splat_sh_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: radix_sort.sorted_indices_buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: splat_buffer.as_entire_binding(),
+                },
+            ],
         });
 
         let quad_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -554,7 +603,7 @@ impl State {
             vertex: wgpu::VertexState {
                 module: &splats_shader,
                 entry_point: Some("vs_main"),
-                buffers: &[Some(splat_quad_layout()), Some(model::GpuGaussian::desc())],
+                buffers: &[Some(splat_quad_layout())],
                 compilation_options: Default::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -606,11 +655,9 @@ impl State {
             splat_sh_buffer,
             splat_sh_bind_group,
             num_splats,
-            sort_entries: Vec::with_capacity(num_splats as usize),
-            sorted_gaussians: Vec::with_capacity(num_splats as usize),
-            sorted_spherical_harmonics: Vec::with_capacity(
-                num_splats as usize * model::SH_FLOAT_COUNT,
-            ),
+            compute_pipeline,
+            radix_sort,
+            sort_keys: Vec::with_capacity(num_splats as usize),
             scene,
             // obj_model,
             camera,
@@ -710,7 +757,6 @@ impl State {
             render_pass.set_bind_group(0, &self.camera_bind_group, &[]);
             render_pass.set_bind_group(1, &self.splat_sh_bind_group, &[]);
             render_pass.set_vertex_buffer(0, self.quad_buffer.slice(..));
-            render_pass.set_vertex_buffer(1, self.splat_buffer.slice(..));
             render_pass.draw(0..4, 0..self.num_splats);
         }
 
@@ -820,53 +866,26 @@ impl State {
         self.sort_and_upload_splats();
     }
 
-    /// Sort splats back-to-front by camera-space depth and upload the reordered
-    /// instance and SH buffers.
+    /// Sort splats back-to-front by camera-space depth on the GPU. The render
+    /// shader consumes the resulting permutation directly, so no splat data is
+    /// reordered on the CPU.
     fn sort_and_upload_splats(&mut self) {
         let view = self.camera.calc_matrix();
-        let splats = &self.scene.splats;
+        self.sort_keys.clear();
 
-        self.sort_entries.clear();
-        for (index, splat) in splats.iter().enumerate() {
+        for splat in &self.scene.splats {
             let camera_centroid = view
                 * cgmath::Vector4::new(splat.centroid.x, splat.centroid.y, splat.centroid.z, 1.0);
-
-            self.sort_entries.push(SplatSortEntry {
-                camera_z: camera_centroid.z,
-                splat_index: index as u32,
-            });
+            self.sort_keys.push(sort::sortable_key(camera_centroid.z));
         }
 
         // Camera-space z is negative in front, so ascending order places the
         // farthest splats first.
-        self.sort_entries
-            .sort_unstable_by(|a, b| a.camera_z.total_cmp(&b.camera_z));
-
-        self.sorted_gaussians.clear();
-        self.sorted_spherical_harmonics.clear();
-
-        for entry in &self.sort_entries {
-            let splat = &splats[entry.splat_index as usize];
-
-            self.sorted_gaussians.push(model::GpuGaussian {
-                centroid: [splat.centroid.x, splat.centroid.y, splat.centroid.z],
-                opacity: splat.opacity,
-                scale: splat.scale,
-                rotation: splat.rotation,
-            });
-            self.sorted_spherical_harmonics
-                .extend_from_slice(&splat.spherical_harmonics);
-        }
-
-        self.queue.write_buffer(
-            &self.splat_buffer,
-            0,
-            bytemuck::cast_slice(&self.sorted_gaussians),
-        );
-        self.queue.write_buffer(
-            &self.splat_sh_buffer,
-            0,
-            bytemuck::cast_slice(&self.sorted_spherical_harmonics),
+        self.radix_sort.sort(
+            &self.device,
+            &self.queue,
+            &self.compute_pipeline,
+            &self.sort_keys,
         );
     }
 
@@ -952,7 +971,6 @@ impl State {
             render_pass.set_bind_group(0, &self.camera_bind_group, &[]);
             render_pass.set_bind_group(1, &self.splat_sh_bind_group, &[]);
             render_pass.set_vertex_buffer(0, self.quad_buffer.slice(..));
-            render_pass.set_vertex_buffer(1, self.splat_buffer.slice(..));
             render_pass.draw(0..4, 0..self.num_splats);
         }
 

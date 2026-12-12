@@ -40,10 +40,12 @@ impl Camera {
         let (sin_pitch, cos_pitch) = self.pitch.0.sin_cos();
         let (sin_yaw, cos_yaw) = self.yaw.0.sin_cos();
 
+        // The splat scenes are authored with a Y-down world axis, so the camera
+        // uses -Y as its up vector; this matches the original renderer.
         Matrix4::look_to_rh(
             self.position,
             Vector3::new(cos_pitch * cos_yaw, sin_pitch, cos_pitch * sin_yaw).normalize(),
-            Vector3::unit_y(),
+            -Vector3::unit_y(),
         )
     }
 }
@@ -90,6 +92,8 @@ pub struct CameraController {
 }
 
 impl CameraController {
+    /// `speed` is world units per second. `sensitivity` is radians per mouse
+    /// pixel for looking and world units per scroll pixel for zooming.
     pub fn new(speed: f32, sensitivity: f32) -> Self {
         Self {
             amount_left: 0.0,
@@ -142,16 +146,20 @@ impl CameraController {
     }
 
     pub fn handle_mouse(&mut self, mouse_dx: f64, mouse_dy: f64) {
-        self.rotate_horizontal = mouse_dx as f32;
-        self.rotate_vertical = mouse_dy as f32;
+        // Accumulate: several motion events can arrive between two frames, and
+        // overwriting would silently discard all but the last one.
+        self.rotate_horizontal += mouse_dx as f32;
+        self.rotate_vertical += mouse_dy as f32;
     }
 
     pub fn handle_mouse_scroll(&mut self, delta: &MouseScrollDelta) {
-        self.scroll = -match delta {
+        let pixels = match delta {
             // I'm assuming a line is about 100 pixels
             MouseScrollDelta::LineDelta(_, scroll) => scroll * 100.0,
             MouseScrollDelta::PixelDelta(PhysicalPosition { y: scroll, .. }) => *scroll as f32,
         };
+        // Accumulate multiple wheel events that arrive before the next frame.
+        self.scroll -= pixels;
     }
 
     pub fn update_camera(&mut self, camera: &mut Camera, dt: Duration) {
@@ -160,7 +168,9 @@ impl CameraController {
         // Move forward/backward and left/right
         let (yaw_sin, yaw_cos) = camera.yaw.0.sin_cos();
         let forward = Vector3::new(yaw_cos, 0.0, yaw_sin).normalize();
-        let right = Vector3::new(-yaw_sin, 0.0, yaw_cos).normalize();
+        // With a Y-down world axis, screen-right is the negative of the usual
+        // `forward x +Y` direction.
+        let right = Vector3::new(yaw_sin, 0.0, -yaw_cos).normalize();
         camera.position += forward * (self.amount_forward - self.amount_backward) * self.speed * dt;
         camera.position += right * (self.amount_right - self.amount_left) * self.speed * dt;
 
@@ -168,19 +178,22 @@ impl CameraController {
         // Note: this isn't an actual zoom. The camera's position
         // changes when zooming. I've added this to make it easier
         // to get closer to an object you want to focus on.
+        // Wheel input is a pixel displacement, so it is not scaled by `dt` and
+        // is decoupled from the (much larger) movement speed.
         let (pitch_sin, pitch_cos) = camera.pitch.0.sin_cos();
         let scrollward =
             Vector3::new(pitch_cos * yaw_cos, pitch_sin, pitch_cos * yaw_sin).normalize();
-        camera.position += scrollward * self.scroll * self.speed * self.sensitivity * dt;
+        camera.position += scrollward * self.scroll * self.sensitivity;
         self.scroll = 0.0;
 
-        // Move up/down. Since we don't use roll, we can just
-        // modify the y coordinate directly.
-        camera.position.y += (self.amount_up - self.amount_down) * self.speed * dt;
+        // Move up/down. The world Y axis points down, so "up" subtracts from Y.
+        camera.position.y -= (self.amount_up - self.amount_down) * self.speed * dt;
 
-        // Rotate
-        camera.yaw += Rad(self.rotate_horizontal) * self.sensitivity * dt;
-        camera.pitch += Rad(-self.rotate_vertical) * self.sensitivity * dt;
+        // Rotate. Mouse motion is already a displacement, so it is applied per
+        // pixel rather than scaled by `dt` (which would make look speed depend
+        // on the frame rate). The Y-down axis flips both signs.
+        camera.yaw -= Rad(self.rotate_horizontal) * self.sensitivity;
+        camera.pitch += Rad(self.rotate_vertical) * self.sensitivity;
 
         // If process_mouse isn't called every frame, these values
         // will not get set to zero, and the camera will rotate

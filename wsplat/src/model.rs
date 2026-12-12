@@ -195,24 +195,27 @@ pub struct Scene {
 
 /// GPU-side per-splat instance data (centroid, opacity, log-scale, rotation).
 ///
-/// This mirrors the compact 44-byte C-style struct:
-/// - location 1: `vec3 centroid` (offset 0)
-/// - location 2: `float opacity` (offset 12)
-/// - location 3: `vec3 scale` (offset 16)
-/// - location 4: `vec4 rotation` (offset 28, stored as w, x, y, z)
+/// This mirrors the 48-byte WGSL storage layout:
+/// - offset 0:  `vec3 centroid`
+/// - offset 12: `float opacity`
+/// - offset 16: `vec3 scale`
+/// - offset 28: padding
+/// - offset 32: `vec4 rotation` (stored as w, x, y, z)
 ///
 /// The 48 spherical-harmonic floats are kept in a separate read-only storage
-/// buffer and indexed by `instance_index`.
+/// buffer and indexed by the original splat index.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuGaussian {
     pub centroid: [f32; 3],
     pub opacity: f32,
     pub scale: [f32; 3],
+    pub _pad: f32,
     pub rotation: [f32; 4],
 }
 
 impl GpuGaussian {
+    #[allow(dead_code)]
     pub fn desc() -> wgpu::VertexBufferLayout<'static> {
         wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<GpuGaussian>() as wgpu::BufferAddress,
@@ -234,7 +237,7 @@ impl GpuGaussian {
                     format: wgpu::VertexFormat::Float32x3,
                 },
                 wgpu::VertexAttribute {
-                    offset: 28,
+                    offset: 32,
                     shader_location: 4,
                     format: wgpu::VertexFormat::Float32x4,
                 },
@@ -467,3 +470,4 @@ pub fn load_ply(path: &str) -> anyhow::Result<Scene> {
 
     Ok(Scene { splats })
 }
+
