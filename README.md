@@ -13,6 +13,8 @@ Tested with ~1 million splats rendered in real time:
 
 ![Back to the future cafe](images/scene1.png)
 
+![south_building](images/south_building.png)
+
 Tested on an NVIDIA GeForce RTX 2070 Max-Q, 8 GB VRAM on Fedora Linux 44 using the Vulkan API (wgpu)
 
 ## Requirements
