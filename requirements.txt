@@ -1,0 +1,8 @@
+# Install CUDA-enabled PyTorch first (choose the index matching your CUDA/driver), e.g.:
+#   uv pip install --python .venv/bin/python torch --index-url https://download.pytorch.org/whl/cu130
+numpy
+Pillow
+scikit-learn
+pycolmap
+opencv-python-headless
+gsplat

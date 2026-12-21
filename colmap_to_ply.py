@@ -583,28 +583,8 @@ def train_splats(
     )
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description=(
-            "Train 3D Gaussian splats from a COLMAP dataset with gsplat and "
-            "export a scene PLY."
-        )
-    )
-    parser.add_argument(
-        "colmap_input",
-        type=Path,
-        help=(
-            "COLMAP dataset directory (containing sparse/ and images/), "
-            "sparse model directory, or a COLMAP file inside it."
-        ),
-    )
-    parser.add_argument(
-        "output",
-        type=Path,
-        nargs="?",
-        default=Path("scene.ply"),
-        help="Output PLY path (default: scene.ply).",
-    )
+def add_training_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add the gsplat training options shared by the CLI entry points."""
     parser.add_argument("--steps", type=int, default=15000, help="Training steps (default: 15000).")
     parser.add_argument(
         "--downscale",
@@ -665,58 +645,88 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="cuda",
         help="Torch device (default: cuda).",
     )
+
+
+def validate_training_arguments(args: argparse.Namespace) -> str | None:
+    """Return an error message for invalid training options, or None."""
+    if args.steps <= 0:
+        return "--steps must be positive"
+    if args.downscale <= 0:
+        return "--downscale must be positive"
+    if not 0.0 < args.init_opacity < 1.0:
+        return "--init-opacity must be strictly between 0 and 1"
+    if args.init_scale <= 0.0:
+        return "--init-scale must be positive"
+    if not 0.0 < args.max_scale_percentile <= 100.0:
+        return "--max-scale-percentile must be in (0, 100]"
+    if not 0.0 <= args.ssim_lambda <= 1.0:
+        return "--ssim-lambda must be in [0, 1]"
+    if args.sh_degree_interval <= 0:
+        return "--sh-degree-interval must be positive"
+    return None
+
+
+def run_training(colmap_input: Path, output: Path, args: argparse.Namespace) -> None:
+    """Load a COLMAP dataset and train/export a gsplat PLY."""
+    model_dir, images_dir = find_colmap_paths(colmap_input)
+    print(f"COLMAP model: {model_dir}")
+    print(f"Images:       {images_dir}")
+    data = load_colmap_data(model_dir, images_dir, args.downscale)
+    print(
+        f"Loaded {len(data['images'])} images, {len(data['points']):,} points, "
+        f"scene scale={data['scene_scale']:.3f}"
+    )
+    train_splats(
+        data,
+        output_path=output.expanduser().resolve(),
+        steps=args.steps,
+        sh_degree=args.sh_degree,
+        sh_degree_interval=args.sh_degree_interval,
+        init_opacity=args.init_opacity,
+        init_scale=args.init_scale,
+        max_scale_percentile=args.max_scale_percentile,
+        ssim_lambda=args.ssim_lambda,
+        seed=args.seed,
+        print_every=args.print_every,
+        device=args.device,
+    )
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Train 3D Gaussian splats from a COLMAP dataset with gsplat and "
+            "export a scene PLY."
+        )
+    )
+    parser.add_argument(
+        "colmap_input",
+        type=Path,
+        help=(
+            "COLMAP dataset directory (containing sparse/ and images/), "
+            "sparse model directory, or a COLMAP file inside it."
+        ),
+    )
+    parser.add_argument(
+        "output",
+        type=Path,
+        nargs="?",
+        default=Path("scene.ply"),
+        help="Output PLY path (default: scene.ply).",
+    )
+    add_training_arguments(parser)
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-
-    if args.steps <= 0:
-        print("error: --steps must be positive", file=sys.stderr)
-        return 2
-    if args.downscale <= 0:
-        print("error: --downscale must be positive", file=sys.stderr)
-        return 2
-    if not 0.0 < args.init_opacity < 1.0:
-        print("error: --init-opacity must be strictly between 0 and 1", file=sys.stderr)
-        return 2
-    if args.init_scale <= 0.0:
-        print("error: --init-scale must be positive", file=sys.stderr)
-        return 2
-    if not 0.0 < args.max_scale_percentile <= 100.0:
-        print("error: --max-scale-percentile must be in (0, 100]", file=sys.stderr)
-        return 2
-    if not 0.0 <= args.ssim_lambda <= 1.0:
-        print("error: --ssim-lambda must be in [0, 1]", file=sys.stderr)
-        return 2
-    if args.sh_degree_interval <= 0:
-        print("error: --sh-degree-interval must be positive", file=sys.stderr)
+    error = validate_training_arguments(args)
+    if error is not None:
+        print(f"error: {error}", file=sys.stderr)
         return 2
 
     try:
-        model_dir, images_dir = find_colmap_paths(args.colmap_input)
-        print(f"COLMAP model: {model_dir}")
-        print(f"Images:       {images_dir}")
-        data = load_colmap_data(model_dir, images_dir, args.downscale)
-        print(
-            f"Loaded {len(data['images'])} images, {len(data['points']):,} points, "
-            f"scene scale={data['scene_scale']:.3f}"
-        )
-        output_path = args.output.expanduser().resolve()
-        train_splats(
-            data,
-            output_path=output_path,
-            steps=args.steps,
-            sh_degree=args.sh_degree,
-            sh_degree_interval=args.sh_degree_interval,
-            init_opacity=args.init_opacity,
-            init_scale=args.init_scale,
-            max_scale_percentile=args.max_scale_percentile,
-            ssim_lambda=args.ssim_lambda,
-            seed=args.seed,
-            print_every=args.print_every,
-            device=args.device,
-        )
+        run_training(args.colmap_input, args.output, args)
     except (FileNotFoundError, ValueError, ImportError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

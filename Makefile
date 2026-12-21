@@ -13,15 +13,38 @@ MANIFEST := wsplat/Cargo.toml
 LOG     ?= warn,wsplat=info,calloop=error
 SCENE   ?=
 
+# Python scene-building pipeline defaults.
+PYTHON      ?= .venv/bin/python
+COLMAP      ?=
+VIDEO       ?=
+INPUT       ?=
+OUT         ?= scene.ply
+WORKSPACE   ?=
+FPS         ?= 2
+SHARPNESS   ?= 80
+MAX_FRAME_SIZE ?= 1920
+COLMAP_THREADS ?= 4
+OVERLAP     ?= 10
+CAMERA_MODEL ?= SIMPLE_RADIAL
+VOCAB_TREE  ?=
+STEPS       ?= 15000
+DOWNSCALE   ?= 4
+SH_DEGREE   ?= 3
+EXTRA_ARGS  ?=
+
 ifeq ($(strip $(SCENE)),)
 SCENE_ARG :=
 else
 SCENE_ARG := "$(SCENE)"
 endif
 
+VIDEO_WORKSPACE_ARG := $(if $(strip $(WORKSPACE)),--workspace "$(WORKSPACE)",)
+VOCAB_TREE_ARG := $(if $(strip $(VOCAB_TREE)),--vocab-tree "$(VOCAB_TREE)",)
+
 .DEFAULT_GOAL := run
 
-.PHONY: all run run-debug build build-debug check test fmt clippy install clean help
+.PHONY: all run run-debug build build-debug check test fmt clippy install clean help \
+        scene scene-video scene-colmap
 
 all: run
 
@@ -65,6 +88,41 @@ install:
 clean:
 	$(CARGO) clean --manifest-path $(MANIFEST)
 
+## Build a scene PLY from a video (sharp frame sampling + pycolmap + gsplat)
+scene-video:
+	@if [ -z "$(strip $(VIDEO))" ]; then \
+		echo "error: set VIDEO=path/to/video.mp4" >&2; exit 2; \
+	fi
+	$(PYTHON) make_scene.py "$(VIDEO)" "$(OUT)" --mode video \
+		--fps $(FPS) --min-sharpness $(SHARPNESS) --overlap $(OVERLAP) \
+		--max-frame-size $(MAX_FRAME_SIZE) --colmap-threads $(COLMAP_THREADS) \
+		--camera-model "$(CAMERA_MODEL)" \
+		$(VIDEO_WORKSPACE_ARG) $(VOCAB_TREE_ARG) \
+		--steps $(STEPS) --downscale $(DOWNSCALE) --sh-degree $(SH_DEGREE) \
+		$(EXTRA_ARGS)
+
+## Build a scene PLY from a COLMAP dataset (sparse model + images)
+scene-colmap:
+	@if [ -z "$(strip $(COLMAP))" ]; then \
+		echo "error: set COLMAP=path/to/colmap_dataset" >&2; exit 2; \
+	fi
+	$(PYTHON) colmap_to_ply.py "$(COLMAP)" "$(OUT)" \
+		--steps $(STEPS) --downscale $(DOWNSCALE) --sh-degree $(SH_DEGREE) \
+		$(EXTRA_ARGS)
+
+## Auto-detect INPUT as a video or COLMAP dataset and build a scene PLY
+scene:
+	@if [ -z "$(strip $(INPUT))" ]; then \
+		echo "error: set INPUT=path/to/video_or_colmap_dataset" >&2; exit 2; \
+	fi
+	$(PYTHON) make_scene.py "$(INPUT)" "$(OUT)" \
+		--fps $(FPS) --min-sharpness $(SHARPNESS) --overlap $(OVERLAP) \
+		--max-frame-size $(MAX_FRAME_SIZE) --colmap-threads $(COLMAP_THREADS) \
+		--camera-model "$(CAMERA_MODEL)" \
+		$(VIDEO_WORKSPACE_ARG) $(VOCAB_TREE_ARG) \
+		--steps $(STEPS) --downscale $(DOWNSCALE) --sh-degree $(SH_DEGREE) \
+		$(EXTRA_ARGS)
+
 ## Show this help
 help:
 	@echo "3dgs-rs"
@@ -79,4 +137,15 @@ help:
 	@echo "  make install                  install binary to ~/.cargo/bin"
 	@echo "  make clean                    remove build artifacts"
 	@echo ""
+	@echo "Scene pipelines:"
+	@echo "  make scene-video VIDEO=clip.mp4 [OUT=scene.ply]"
+	@echo "  make scene-colmap COLMAP=path/to/dataset [OUT=scene.ply]"
+	@echo "  make scene INPUT=clip_or_dataset [OUT=scene.ply]"
+	@echo "    Options: FPS=2 SHARPNESS=80 STEPS=15000 DOWNSCALE=4"
+	@echo "             MAX_FRAME_SIZE=1920 COLMAP_THREADS=4"
+	@echo "             WORKSPACE=dir CAMERA_MODEL=SIMPLE_RADIAL"
+	@echo "             EXTRA_ARGS='--init-opacity 0.1 ...'"
+	@echo ""
 	@echo "Requires: make, Rust (stable, via rustup), Vulkan/Metal/DX12 GPU driver."
+	@echo "Scene pipelines also require .venv Python with gsplat, pycolmap,"
+	@echo "opencv-python(-headless), numpy, Pillow, and scikit-learn or scipy."

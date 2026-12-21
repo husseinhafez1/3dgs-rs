@@ -1,63 +1,66 @@
 # 3dgs-rs
 
-A real-time 3D Gaussian splatting renderer written in Rust with [wgpu](https://wgpu.rs/).
-
-Tested with ~1 million splats rendered in real time:
-
-| Scene | Splats | Source |
-|---|---|---|
-| **"SHPO1" ("My cat – Shpo!")** by [geor](https://superspl.at/user/geor) | 546k | [SuperSplat](https://superspl.at/scene/32dd9d7e) · CC BY 4.0 |
-| **"Back to the future cafe"** by [alatienda](https://superspl.at/user/alatienda) | 997k | [SuperSplat](https://superspl.at/scene/b49c8638) · CC BY 4.0 |
+Real-time 3D Gaussian splatting renderer in Rust with [wgpu](https://wgpu.rs/).
 
 ![SHPO1](images/scene.png)
 
 ![Back to the future cafe](images/scene1.png)
 
-![south_building](images/south_building.png)
+## Training results
 
-Tested on an NVIDIA GeForce RTX 2070 Max-Q, 8 GB VRAM on Fedora Linux 44 using the Vulkan API (wgpu)
+Trained from COLMAP (south building):
+
+![South building trained from COLMAP](images/south_building.png)
+
+Trained from video ([source](https://www.pexels.com/video/drone-orbit-over-a-old-tower-19395349/)):
+
+![Drone orbit over an old tower trained from video](images/drone.png)
+
+Tested on an NVIDIA GeForce RTX 2070 Max-Q (8 GB VRAM), Fedora Linux 44, Vulkan.
 
 ## Requirements
 
-- `make`
-- [Rust](https://rustup.rs/) (stable) with Cargo
-- A GPU with a Vulkan (Linux/Windows), Metal (macOS), or DX12 driver
+- `make`, Rust (stable), and a Vulkan/Metal/DX12 GPU driver
+- Scene creation: CUDA PyTorch with `gsplat`, `pycolmap`, `numpy`, `Pillow`,
+  `scikit-learn` or `scipy`, plus `opencv-python-headless` for video
+
+```bash
+# Install CUDA-enabled PyTorch first, then:
+uv pip install --python .venv/bin/python -r requirements.txt
+```
 
 ## Usage
 
 ```bash
-make                          # run the release build (default)
-make run SCENE=path/to.ply    # run a specific scene
-make run-debug SCENE=...      # run the debug build
-make build                    # build the release binary
-make install                  # install `wsplat` to ~/.cargo/bin
-make help                     # list all targets
+make                          # run release build
+make run SCENE=path/to.ply    # run a scene
+make build                    # build release binary
+make install                  # install wsplat to ~/.cargo/bin
+make help                     # list targets
 ```
 
-`SCENE` is passed to the renderer as its first argument. When omitted, it
-falls back to `wsplat/src/scene.ply`. Set `LOG=debug` (or `LOG=info`) to
-change the log level.
+`SCENE` defaults to `wsplat/src/scene.ply`; `LOG=debug` enables debug logs.
 
-## Creating a scene from COLMAP
-
-`colmap_to_ply.py` trains 3D Gaussian splats from a COLMAP dataset (sparse
-reconstruction + images) using gsplat, then exports a scene PLY:
+## Creating scenes
 
 ```bash
-.venv/bin/python colmap_to_ply.py path/to/colmap_scene scene.ply
-make run SCENE=scene.ply
+make scene-video VIDEO=path/to/video.mp4 OUT=scene.ply
+make scene-colmap COLMAP=path/to/colmap_scene OUT=scene.ply
+make scene INPUT=path/to/video_or_colmap OUT=scene.ply
 ```
 
-Training requires a CUDA GPU and a CUDA build of PyTorch, plus
-`gsplat`, `pycolmap`, `numpy`, `Pillow`, and `scikit-learn` or `scipy`
-(used to estimate initial splat sizes from nearest COLMAP points). The first
-gsplat run JIT-compiles its CUDA kernels, which can take a few minutes; if
-your default GCC is newer than `nvcc` supports, point `CC`/`CXX` at a
-supported compiler (for example `CC=gcc-15 CXX=g++-15`).
+`make_scene.py` samples sharp frames from video with OpenCV, runs pycolmap
+feature extraction, sequential matching, incremental mapping, and undistortion,
+then trains with gsplat and exports a `wsplat`-compatible 3DGS PLY. COLMAP
+inputs skip reconstruction. `colmap_to_ply.py <colmap_input> [output.ply]`
+also works directly.
 
-Useful options: `--steps 15000` (default), `--downscale 4` (default; use
-`--downscale 8` for much faster training on large images), `--sh-degree 3`
-(default), `--init-opacity`, `--init-scale`, `--max-scale-percentile`, and
-`--ssim-lambda`. Run `colmap_to_ply.py --help` for all options. Training uses
-the COLMAP world coordinates and writes a standard 3DGS PLY directly usable
-by `wsplat`.
+Useful Make options: `FPS=2`, `SHARPNESS=80`, `MAX_FRAME_SIZE=1920`,
+`COLMAP_THREADS=4`, `OVERLAP=10`, `CAMERA_MODEL=SIMPLE_RADIAL`,
+`WORKSPACE=dir`, `STEPS=15000`, `DOWNSCALE=4`, `SH_DEGREE=3`,
+`EXTRA_ARGS=...`. Lower `COLMAP_THREADS`/`MAX_FRAME_SIZE` if COLMAP runs out of
+RAM. Video workspaces default to `<video_stem>_colmap/`.
+
+The first gsplat run JIT-compiles CUDA kernels; point `CC`/`CXX` at a compiler
+supported by `nvcc` if needed. Run `--help` on `make_scene.py` or
+`colmap_to_ply.py` for all options.
